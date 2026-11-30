@@ -1,0 +1,27 @@
+# Example only. Do not use a mock/nominal calibration for real motion.
+# Single arm shown. Verify can0=CAN1 left and can1=CAN2 right on this module.
+robot:
+  type: openapplearm
+  id: follower_left
+  calibration_dir: calibration/robot
+  buses:
+    left:
+      backend: socketcan
+      channel: can0
+      bitrate: 1000000
+      data_bitrate: 5000000
+      fd: true
+      allow_motion: false
+      state_timeout_s: 0.35
+  cameras:
+    left_wrist: {type: opencv, index_or_path: 0, fps: 30, width: 640, height: 480}
+    right_wrist: {type: opencv, index_or_path: 1, fps: 30, width: 640, height: 480}
+    front:
+      type: intelrealsense
+      serial_number_or_name: REPLACE_WITH_D435_SERIAL
+      fps: 30
+      width: 640
+      height: 480
+      use_depth: true
+# Actual leader bitrate and ID/range parameters must be read and configured
+# independently; never assume the follower's 1M/5M settings apply to DM-H3510.

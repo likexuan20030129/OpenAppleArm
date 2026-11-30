@@ -1,0 +1,22 @@
+# Mock fixture: python tests/mock_devices.py lerobot.scripts.lerobot_teleoperate --config_path=configs/teleoperate.yaml
+robot:
+  type: openapplearm
+  id: mock_follower
+  buses:
+    left: {backend: mock, channel: mock_left}
+    right: {backend: mock, channel: mock_right}
+  calibration_dir: calibration/robot
+  cameras:
+    left_wrist: {type: openapplearm_mock, fps: 30, width: 160, height: 120, seed: 1}
+    right_wrist: {type: openapplearm_mock, fps: 30, width: 160, height: 120, seed: 2}
+    front: {type: openapplearm_mock, fps: 30, width: 160, height: 120, seed: 3}
+teleop:
+  type: openapplearm_leader
+  id: mock_leader
+  buses:
+    left: {backend: mock, channel: mock_left}
+    right: {backend: mock, channel: mock_right}
+  calibration_dir: calibration/teleoperator
+fps: 30
+teleop_time_s: 5
+display_data: false

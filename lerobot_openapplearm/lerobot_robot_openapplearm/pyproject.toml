@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=75,<79"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lerobot_robot_openapplearm"
+version = "0.1.0"
+description = "OpenAppleArm V2 SI-unit Damiao robot plugin for LeRobot"
+requires-python = ">=3.12"
+dependencies = ["lerobot[core_scripts,damiao]==0.7.0", "numpy>=2,<2.3"]
+
+[project.optional-dependencies]
+realsense = ["pyrealsense2>=2.55"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["lerobot_robot_openapplearm*"]
+
+[tool.setuptools.package-data]
+lerobot_robot_openapplearm = ["*.urdf", "*.source.json"]

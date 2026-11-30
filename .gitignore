@@ -1,0 +1,15 @@
+.venv/
+.hf/
+OpenAppleArm_Dataset/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.aws/
+.codex/
+.agents/
+.vscode/
+.env
+.env.*
+**/logs/
+**/calibration/

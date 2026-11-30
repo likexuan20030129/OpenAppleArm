@@ -1,0 +1,16 @@
+# Physical SocketCAN example; fill matching hardware calibration and verify ports.
+robot:
+  type: openapplearm
+  id: follower_both
+  calibration_dir: calibration/robot
+  buses:
+    left: {backend: socketcan, channel: can0, allow_motion: false}
+    right: {backend: socketcan, channel: can1, allow_motion: false}
+policy:
+  path: policies/checkpoints/smolvla/pretrained_model
+strategy: {type: base}
+device: cpu
+fps: 30
+task: REPLACE_WITH_TRAINING_TASK
+duration: 10
+display_data: false

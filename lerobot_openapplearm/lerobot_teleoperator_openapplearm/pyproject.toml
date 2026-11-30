@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=75,<79"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lerobot_teleoperator_openapplearm"
+version = "0.1.0"
+description = "Eight-axis per side DM-H3510 leader plugin for LeRobot"
+requires-python = ">=3.12"
+dependencies = ["lerobot_robot_openapplearm==0.1.0"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["lerobot_teleoperator_openapplearm*"]

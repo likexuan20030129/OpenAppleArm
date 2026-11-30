@@ -1,0 +1,37 @@
+# Mock fixture: python tests/mock_devices.py lerobot.scripts.lerobot_record --config_path=configs/record.yaml
+robot:
+  type: openapplearm
+  id: mock_follower
+  buses:
+    left: {backend: mock, channel: mock_left}
+    right: {backend: mock, channel: mock_right}
+  calibration_dir: calibration/robot
+  cameras:
+    left_wrist: {type: openapplearm_mock, fps: 30, width: 160, height: 120, seed: 1}
+    right_wrist: {type: openapplearm_mock, fps: 30, width: 160, height: 120, seed: 2}
+    front: {type: openapplearm_mock, fps: 30, width: 160, height: 120, seed: 3}
+teleop:
+  type: openapplearm_leader
+  id: mock_leader
+  buses:
+    left: {backend: mock, channel: mock_left}
+    right: {backend: mock, channel: mock_right}
+  calibration_dir: calibration/teleoperator
+dataset:
+  repo_id: local/openapplearm_mock
+  root: ../OpenAppleArm_Dataset/mock_recording
+  single_task: Mock bimanual joint-space teleoperation
+  fps: 30
+  episode_time_s: 3
+  reset_time_s: 0
+  num_episodes: 2
+  video: true
+  push_to_hub: false
+  no_stamp: true
+  num_image_writer_processes: 0
+  num_image_writer_threads_per_camera: 2
+  rgb_encoder:
+    vcodec: h264
+    pix_fmt: yuv420p
+display_data: false
+play_sounds: false

@@ -1,0 +1,232 @@
+"""Application units and permissions around the documented LeRobot motor API.
+
+No transport wrapper, subclass of DamiaoMotorsBus, CAN frames, register access,
+private codec/cache access or firmware configuration lives here.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import re
+import time
+
+from lerobot.motors import Motor, MotorNormMode
+from lerobot.motors.damiao import DamiaoMotorsBus
+from lerobot.motors.damiao.tables import MOTOR_LIMIT_PARAMS, MotorType
+
+
+@dataclass
+class BusConfig:
+    backend: str = 'socketcan'
+    channel: str = 'can0'
+    bitrate: int = 1_000_000
+    data_bitrate: int = 5_000_000
+    fd: bool = True
+    allow_motion: bool = False
+    state_timeout_s: float = .35
+
+    def __post_init__(self):
+        if self.backend not in ('socketcan', 'mock'):
+            raise ValueError('Use socketcan, or explicitly registered test-only mock')
+        if not isinstance(self.channel,str) or not re.fullmatch(r'[\w.:-]{1,15}',self.channel,flags=re.ASCII):
+            raise ValueError('channel must be a Linux CAN interface name')
+        if not math.isfinite(self.state_timeout_s) or self.state_timeout_s <= 0:
+            raise ValueError('state_timeout_s must be positive')
+        if type(self.fd) is not bool or type(self.allow_motion) is not bool:
+            raise ValueError('fd and allow_motion must be bool')
+        if any(type(v) is not int or v <= 0 for v in (self.bitrate,self.data_bitrate)):
+            raise ValueError('CAN bitrates must be positive integers')
+
+
+@dataclass
+class JointSpec:
+    id: int
+    recv_id: int
+    model: str
+    direction: int = 1
+    offset_rad: float = 0.
+    min_rad: float = -3.14
+    max_rad: float = 3.14
+
+    def validate(self,name):
+        if (type(self.id) is not int or not 1 <= self.id <= 15 or
+                type(self.recv_id) is not int or not 1 <= self.recv_id <= 0x7FE or
+                self.direction not in (-1,1)):
+            raise ValueError(f'{name}: invalid ID, feedback ID or direction')
+        if not all(math.isfinite(v) for v in (self.offset_rad,self.min_rad,self.max_rad)) or self.min_rad >= self.max_rad:
+            raise ValueError(f'{name}: invalid joint limits')
+        if name.endswith('joint_4') and self.min_rad < 0:
+            raise ValueError('J4 must retain its nonnegative mechanical boundary')
+        if self.model.upper() not in MotorType.__members__:
+            raise ValueError(f'{name}: unsupported LeRobot motor model {self.model}')
+
+
+@dataclass(frozen=True)
+class JointState:
+    position: float
+    velocity: float
+    torque: float
+    timestamp: float  # host completion time of these public API reads
+    temperature: float = 25.
+
+
+def joint_to_motor(spec,q,dq,tau):
+    return spec.offset_rad+spec.direction*q,spec.direction*dq,spec.direction*tau
+
+
+def motor_to_joint(spec,q,dq,tau):
+    return spec.direction*(q-spec.offset_rad),spec.direction*dq,spec.direction*tau
+
+
+class MotorBus:
+    """Keep application radians outside LeRobot's documented degree-based API."""
+
+    def __init__(self,config,joints,role='follower'):
+        if role not in ('follower','leader') or not joints:
+            raise ValueError('Select follower/leader and at least one joint')
+        for name,spec in joints.items():spec.validate(name)
+        if len({s.id for s in joints.values()}) != len(joints) or len({s.recv_id for s in joints.values()}) != len(joints):
+            raise ValueError('Motor IDs and feedback IDs must be unique on one bus')
+        self.config,self.joints,self.role=config,joints,role
+        motors={n:Motor(id=s.id,model=s.model,norm_mode=MotorNormMode.DEGREES,
+                        motor_type_str=s.model,recv_id=s.recv_id) for n,s in joints.items()}
+        self.native=DamiaoMotorsBus(port=config.channel,motors=motors,
+            can_interface='socketcan' if config.backend=='socketcan' else 'openapplearm_mock',
+            use_can_fd=config.fd,bitrate=config.bitrate,data_bitrate=config.data_bitrate)
+        self.enabled_by_us=set()  # command ownership, NOT measured motor state
+        self.gains={n:(5.,.2) for n in joints}
+
+    @property
+    def is_connected(self):return self.native.is_connected
+
+    @property
+    def needs_disable(self):return bool(self.enabled_by_us)
+
+    def protocol_limits(self,name):return MOTOR_LIMIT_PARAMS[MotorType[self.joints[name].model.upper()]]
+
+    def position_lsb(self,name):return 2*self.protocol_limits(name)[0]/65535
+
+    def connect(self):
+        if self.is_connected:raise RuntimeError('Already connected')
+        self.native.connect(handshake=False)  # public option: default handshake enables motors
+        try:self.read_positions()
+        except BaseException:
+            self.native.disconnect(disable_torque=False)
+            raise
+
+    def _names(self,names):
+        names=list(self.joints) if names is None else ([names] if isinstance(names,str) else list(names))
+        if not names or len(set(names))!=len(names) or any(n not in self.joints for n in names):
+            raise ValueError('Select known, distinct motor names')
+        return names
+
+    def _motion_allowed(self):
+        if not self.is_connected:raise RuntimeError('Disconnected')
+        if self.config.backend!='mock' and not self.config.allow_motion:
+            raise PermissionError('Physical commands require allow_motion=True')
+
+    def read_positions(self,names=None):
+        # read() raises when there is no response; batch API can return cached values.
+        result={}
+        for n in self._names(names):
+            value=float(self.native.read('Present_Position',n))
+            if not math.isfinite(value):raise ValueError(f'{n}: non-finite position')
+            result[n]=self.joints[n].direction*(math.radians(value)-self.joints[n].offset_rad)
+        return result
+
+    def read_states(self,names=None):
+        result={}
+        for n in self._names(names):
+            started=time.monotonic()
+            q=float(self.native.read('Present_Position',n))
+            dq=float(self.native.read('Present_Velocity',n))
+            tau=float(self.native.read('Present_Torque',n))
+            temp=max(float(self.native.read('Temperature_MOS',n)),float(self.native.read('Temperature_Rotor',n)))
+            if not all(math.isfinite(v) for v in (q,dq,tau,temp)) or temp>=70:
+                raise RuntimeError(f'{n}: invalid feedback or temperature >=70 C')
+            now=time.monotonic()
+            if now-started>self.config.state_timeout_s:raise TimeoutError(f'{n}: telemetry reads exceeded deadline')
+            result[n]=JointState(*motor_to_joint(self.joints[n],math.radians(q),math.radians(dq),tau),now,temp)
+        return result
+
+    def set_gains(self,values):
+        self._motion_allowed()
+        for n,(kp,kd) in values.items():
+            if n not in self.joints or not all(math.isfinite(v) for v in (kp,kd)) or not 0<=kp<=500 or not 0<=kd<=5:
+                raise ValueError('Invalid Kp/Kd')
+        self.native.sync_write('Kp',{n:float(v[0]) for n,v in values.items()})
+        self.native.sync_write('Kd',{n:float(v[1]) for n,v in values.items()})
+        self.gains.update(values)
+
+    def _goal(self,n,q):
+        spec=self.joints[n]
+        if not math.isfinite(q) or not spec.min_rad<=q<=spec.max_rad:
+            raise ValueError(f'{n}: target outside joint limits')
+        raw=spec.offset_rad+spec.direction*q
+        pmax=self.protocol_limits(n)[0]
+        if not -pmax<=raw<=pmax:raise ValueError(f'{n}: target outside model range')
+        # Keep boundary targets one position step inside mechanical limits.
+        # LeRobot alone performs quantization and packet encoding.
+        lo,hi=sorted(spec.offset_rad+spec.direction*v for v in (spec.min_rad,spec.max_rad))
+        lo,hi=max(lo,-pmax),min(hi,pmax)
+        step=self.position_lsb(n)
+        if hi-lo<=2*step:raise ValueError('Joint range too small for boundary margin')
+        return math.degrees(min(max(raw,lo+step),hi-step))
+
+    def write_positions(self,positions):
+        self._motion_allowed()
+        if not set(positions).issubset(self.enabled_by_us):raise PermissionError('Enable only the selected joints before writing goals')
+        goals={n:self._goal(n,float(q)) for n,q in positions.items()}
+        self.native.sync_write('Goal_Position',goals)
+        return dict(positions)
+
+    def enable(self,names=None):
+        self._motion_allowed()
+        names=self._names(names)
+        if self.enabled_by_us:raise RuntimeError('Disable the previous selected motors first')
+        positions=self.read_positions(names)
+        for n,q in positions.items():
+            spec=self.joints[n];tolerance=self.position_lsb(n)
+            if not spec.min_rad-tolerance<=q<=spec.max_rad+tolerance:
+                raise ValueError(f'{n}: measured pose outside joint limits')
+        # Neutral position preload uses only the public API, with no raw MIT packet.
+        self.native.sync_write('Kp',{n:0. for n in names})
+        self.native.sync_write('Kd',{n:0. for n in names})
+        self.native.sync_write('Goal_Position',{n:self._goal(n,min(max(q,self.joints[n].min_rad),self.joints[n].max_rad)) for n,q in positions.items()})
+        self.read_positions(names)
+        self.enabled_by_us.update(names)  # cleanup even if enable raises partway
+        try:
+            self.native.enable_torque(names)
+            self.native.sync_write('Kp',{n:self.gains[n][0] for n in names})
+            self.native.sync_write('Kd',{n:self.gains[n][1] for n in names})
+            self.write_positions({n:min(max(q,self.joints[n].min_rad),self.joints[n].max_rad) for n,q in positions.items()})
+        except BaseException:
+            self.disable(names)
+            raise
+
+    def disable(self,names=None):
+        names=self._names(names)
+        if not self.is_connected:return
+        if not set(names).intersection(self.enabled_by_us):self._motion_allowed()
+        self.native.disable_torque(names)
+        self.enabled_by_us.difference_update(names)
+        # Public API exposes position/velocity/torque, not enabled-state bits.
+        # Receiving this position is communication evidence, not disable-state proof.
+        self.read_positions(names)
+
+    def set_zero(self,name):
+        self._motion_allowed()
+        if self.needs_disable:raise RuntimeError('Disable all selected motors before calibration')
+        self.native.set_zero_position(name)
+        raw=math.radians(float(self.native.read('Present_Position',name)))
+        if not math.isfinite(raw) or abs(raw)>.02:raise RuntimeError('Zero readback failed')
+        self.joints[name].offset_rad=0.
+
+    def disconnect(self):
+        if not self.is_connected:return
+        error=None
+        try:
+            if self.enabled_by_us:self.disable(list(self.enabled_by_us))
+        except Exception as exc:error=exc
+        finally:self.native.disconnect(disable_torque=False)
+        if error:raise RuntimeError(f'Disable/cleanup failed: {error}') from error
