@@ -35,7 +35,7 @@ class PublicApiTests(unittest.TestCase):
         obj.connect(calibrate=motion)
         return obj
 
-    def test_real_constructor_is_stock_lerobot_without_subclass(self):
+    def test_real_constructor_is_lerobot_class_without_subclass(self):
         with patch('lerobot_robot_openapplearm.motor_bus.DamiaoMotorsBus', DamiaoMotorsBus):
             bus=self.bus()
         self.assertIs(type(bus.native),DamiaoMotorsBus)
@@ -105,6 +105,15 @@ class PublicApiTests(unittest.TestCase):
         self.assertGreater(bus._goal('left_joint_4',0.),0.)
         with self.assertRaises(ValueError):bus._goal('left_joint_4',-.001)
 
+    def test_zero_settles_before_first_public_readback(self):
+        bus=self.bus(allow=True);bus.connect();self.addCleanup(bus.disconnect)
+        bus.native.calls.clear()
+        with patch('lerobot_robot_openapplearm.motor_bus.time.sleep',
+                   side_effect=lambda delay:bus.native.calls.append(('settle',delay))):
+            bus.set_zero('left_joint_1')
+        self.assertEqual([call[0] for call in bus.native.calls],['set_zero_position','settle','read'])
+        self.assertEqual(bus.joints['left_joint_1'].offset_rad,0.)
+
     def test_overheat_and_nonfinite_telemetry_stop_reads(self):
         bus=self.bus();bus.connect();bus.native.temperatures['left_joint_1']=71
         with self.assertRaises(RuntimeError):bus.read_states()
@@ -119,11 +128,67 @@ class PublicApiTests(unittest.TestCase):
         self.assertFalse(robot.buses['left'].native.enabled)
         with self.assertRaises(PermissionError):robot.send_action(robot.get_observation())
 
+    def test_calibration_connection_accepts_pose_before_zero_is_established(self):
+        register_mock_devices()
+        cfg=OpenAppleArmRobotConfig(id='before_zero',calibration_dir=Path(self.tmp.name),
+            buses={'left':BusConfig(backend='mock',channel='mock_left')})
+        obj=OpenAppleArmRobot(cfg);self.addCleanup(obj.disconnect)
+        obj.buses['left'].native.positions['left_joint_4']=-10.
+        obj.connect(calibrate=False)
+        self.assertTrue(obj.is_connected)
+        self.assertFalse(obj.buses['left'].native.enabled)
+
+    def test_motion_connection_still_rejects_pose_outside_joint_limits(self):
+        register_mock_devices()
+        cfg=OpenAppleArmRobotConfig(id='invalid_pose',calibration_dir=Path(self.tmp.name),
+            buses={'left':BusConfig(backend='mock',channel='mock_left')})
+        obj=OpenAppleArmRobot(cfg);self.addCleanup(obj.disconnect)
+        obj.buses['left'].native.positions['left_joint_4']=-10.
+        with self.assertRaisesRegex(ValueError,'outside calibrated limits'):
+            obj.connect(calibrate=True)
+        self.assertFalse(obj.buses['left'].native.enabled)
+
+    def test_physical_calibration_reads_only_current_joint_position(self):
+        cfg=OpenAppleArmRobotConfig(id='physical_calibration',calibration_dir=Path(self.tmp.name),
+            buses={'left':BusConfig(channel='can0',allow_motion=True)})
+        obj=OpenAppleArmRobot(cfg);self.addCleanup(obj.disconnect)
+        obj.connect(calibrate=False)
+        native=obj.buses['left'].native
+        def answer(prompt):
+            name=prompt.split(':',1)[0]
+            if 'type ZERO' in prompt:
+                native.positions[name]=0.
+                return 'ZERO'
+            if 'small distance' in prompt:
+                native.positions[name]=math.degrees(.05)
+            elif 'first allowed endpoint' in prompt:
+                native.positions[name]=0. if name.endswith(('joint_4','gripper')) else math.degrees(-.2)
+            elif 'other allowed endpoint' in prompt:
+                native.positions[name]=math.degrees(.1)
+            return ''
+        with patch('builtins.input',side_effect=answer),patch('lerobot_robot_openapplearm.motor_bus.time.sleep'):
+            obj.calibrate()
+        self.assertTrue(obj.is_calibrated)
+        self.assertFalse(obj.calibration_fpath.with_suffix('.pending').exists())
+        self.assertTrue(all(c[1]=='Present_Position' for c in native.calls if c[0]=='read'))
+        self.assertEqual(sum(c[0]=='set_zero_position' for c in native.calls),8)
+        self.assertFalse(native.enabled)
+
     def test_robot_actions_keep_radians_outside_native_degree_api(self):
         robot=self.robot();action=robot.get_observation()
         action['left_joint_1.pos']=.1
         self.assertEqual(robot.send_action(action),action)
         self.assertAlmostEqual(robot.buses['left'].native.positions['left_joint_1'],math.degrees(.1))
+
+    def test_robot_accepts_optional_feedforward_without_changing_position_actions(self):
+        robot=self.robot();action=robot.get_observation()
+        returned=robot.send_action(action,velocities={'left_joint_1':.1},torques={'left_joint_1':1.2})
+        self.assertEqual(returned,action)
+        native=robot.buses['left'].native
+        self.assertAlmostEqual(native.velocities['left_joint_1'],math.degrees(.1))
+        self.assertEqual(native.torques['left_joint_1'],1.2)
+        robot.send_action(action)
+        self.assertEqual(native.torques['left_joint_1'],0.)
 
     def test_invalid_action_rejected_before_any_goal_is_written(self):
         robot=self.robot();native=robot.buses['left'].native;before=len(native.calls)

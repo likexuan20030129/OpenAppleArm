@@ -1,61 +1,68 @@
-# OpenAppleArm / LeRobot 达妙控制
+# OpenAppleArm / LeRobot
 
-所有电机操作直接调用 LeRobot 0.7.0 的 `DamiaoMotorsBus` 公开 API，参考[达妙官方使用文档](https://huggingface.co/docs/lerobot/zh/damiao)。机器人插件、只读测试和摆动测试都使用这一条控制路径。电机已由用户在上位机配置为 MIT 模式；`write/sync_write("Goal_Position", ...)` 使用 LeRobot 原生 MIT 位置控制，Kp/Kd 通过其公开写接口设置，不改电机模式、超时或通信参数。
+基于 LeRobot 达妙驱动和 Linux SocketCAN 的机械臂插件，支持位置/MIT控制、Pinocchio重力补偿、相机、遥操和录制。
 
-已删除项目自定义 SocketCAN 包装、报文编解码、寄存器探测、SDK 适配及安装脚本、旧模块回环程序。厂商原始资料和历史日志保留。相机、标定、遥操和录制仍通过 LeRobot 插件使用；旧自定义重力/力矩前馈控制已删除，当前公开位置接口发送速度 0、前馈力矩 0。
+## 安装与接口
 
-## 环境和接口
+在仓库根目录执行：
 
 ```bash
-cd /home/likexuan/Documents/02-OpenAppleArm_Code
+./setup_environment.sh
 source .venv/bin/activate
 ```
 
-新环境用 `./setup_environment.sh` 安装。Python 3.12，依赖固定在 `requirements.txt`。当前 Dual 1004 固件及接线保持不变：`can0` 左臂、`can1` 右臂，CAN-FD 1M/5M。需要重新配置接口时，在系统终端运行文档给出的命令：
+环境固定为Python 3.12、LeRobot 0.7.0、python-can 4.6.1、Pinocchio 4.0.0。安装脚本会应用[达妙MIT接口补丁](patches/README.md)，保留并备份原驱动源码。
+
+当前Dual模块由用户确认使用1004固件，can0接左臂、can1接右臂。接口需要配置时，在系统终端执行：
 
 ```bash
 lerobot-setup-can --mode=setup --interfaces=can0,can1
 ```
 
-不再使用原 `setup_socketcan.sh`，不强制自定义采样点、BRS 或内核驱动补丁。用户已确认所有电机通过 LeRobot 自带测试；旧无回复记录仅是历史。
+使用CAN-FD仲裁1M/数据5M；电机已在上位机配置MIT模式，程序不改电机通信参数。
 
-## 启动测试
-
-两臂只读，默认各读取 ID1–8 三轮：
+## 重力补偿
 
 ```bash
-python /home/likexuan/Documents/damiao_motor_tests/motor_test.py --mode read --side both
+# 离线计算，不打开CAN
+python -m lerobot_robot_openapplearm.gravity_compensation --offline --side left
+
+# 只读实际姿态和计划力矩，不使能
+python -m lerobot_robot_openapplearm.gravity_compensation --inspect --side left
+
+# 实机控制：使能左臂ID1–7，Ctrl+C退出并尝试失能
+python -m lerobot_robot_openapplearm.gravity_compensation --side left
 ```
 
-单电机只读，例如右臂 ID6：
+默认Kp=0、Kd=0.2、全量前馈g(q)、请求100Hz、不缓升；左右臂使用相同默认参数。`--side right/both`选择右臂/双臂，`--duration 10`运行10秒，`--kp 5`叠加启动姿态保持。夹爪ID8不读取、不动作，模型夹爪角默认为0。
 
-```bash
-python /home/likexuan/Documents/damiao_motor_tests/motor_test.py --mode read --side right --id 6
-```
+[gravity_settings.json](lerobot_openapplearm/lerobot_robot_openapplearm/lerobot_robot_openapplearm/gravity_settings.json)默认为空。`--joint-settings`可覆盖每关节增益、方向、偏置和限位；`--calibration`读取本插件SI标定文件。默认URDF保留OpenArm V2的质量、质心和惯量；其他参数见 `--help`。
 
-双臂摆动，启动器固定使用本项目 `.venv` 并记录日志：
+程序保留角度软限位：J4默认约0–140°，边界内5°逐渐削弱向外前馈，越界超过0.5°退出。预测速度超限退出已取消。软限位受循环时延影响，不是机械止挡；前馈上限不包括电机内部PD项或实测总力矩。
 
-```bash
-/home/likexuan/Documents/damiao_motor_tests/run_both_arms_wiggle.sh
-```
+读取通过公开 `read(timeout=.35, fresh=True)` 请求反馈；日志显示最终坐标映射、模型力矩、请求力矩和限位状态。请求力矩不等于实测输出，fresh也不提供电机侧采样时间或协议序号确认。
 
-摆动前支撑好两臂。程序先完成两侧 ID1–7 只读预检，再按左臂→右臂、ID1→7 逐关节使能、摆动、发送回起点目标、失能；ID8 不动作。测试增益、幅度、周期保存在 `arm_wiggle_config.json`；J4 仅朝原始反馈角增加的方向运动。单臂测试用 `motor_test.py --mode wiggle --side left` 或 `--side right`。Ctrl+C 会尝试失能当前关节；清理失败会明确报错。
+## 插件与标定
 
-2026-11-30按用户要求，测试 Kp/Kd 统一提高20%，删除回起点误差超过0.5°和实际摆幅不足25%的验收检查。程序按时间完成轨迹，打印实际偏差/摆幅供人工观察后继续。温度、速度、异常位移和J4正向边界检查保留。此次调整的14项离线检查通过；新增益尚未运行实机运动验证。
+[插件说明](lerobot_openapplearm/README.md)包含API、标定、相机及CLI入口。插件对外使用rad、rad/s、N·m，原生电机API使用度、度/秒、N·m。
 
-只读使用 `connect(handshake=False)`、`read(...)`、`disconnect(disable_torque=False)`，不发送使能、目标或设零命令。LeRobot 默认 `connect()` 握手及官方 CLI 的 `--mode=test` 会发送使能，不能将它们当作纯只读入口。公开 API 不提供硬件使能位或参数寄存器读回；本项目只报告收到遥测、已调用失能命令，不声称验证了硬件失能状态。
+官方OpenArm标定完成硬件设零，但不会测量每个关节的方向和实际端点；默认±90°字段不是实测软限位，也不能直接作为本插件的SI标定文件。运动所需的坐标映射和范围须与实际装配匹配。
 
-## 插件与验证
+## 当前调试状态
 
-[插件说明](lerobot_openapplearm/README.md)包含标定、相机和 CLI 示例。独立测试使用原始电机角度（度）；插件对外维持标定后的弧度和 N·m，在 API 边界转换单位。
+- 用户报告两臂通信通过、官方双臂标定完成，右臂重力补偿正常。
+- 左J4仍有自行正向弯曲问题，根因待查。手动按URDF正向弯曲时反馈为+24.2066°，程序保持direction=+1。
+- 当前代码使用全量补偿、无左臂特殊倍率、无预测速度退出；该版本尚未完成实机运动验收。
+- 离线回归、虚拟CAN、只读预览及模拟录制回读已验证；这些结果不代表左J4问题已经解决。
+
+## 验证
 
 ```bash
 python -m unittest discover -s lerobot_openapplearm/tests -v
-python -m unittest discover -s /home/likexuan/Documents/damiao_motor_tests -v
 python lerobot_openapplearm/tests/check_hardware.py --mock-flow
 python -m pip check
 ```
 
-模拟设备仅在测试入口显式注册，实机错误不会回退模拟。模拟通过不代表实机运动或负载验证。
+模拟入口显式注册测试设备，不回退替代实机。TorchCodec需要系统FFmpeg共享库；模拟视频回读使用PyAV。
 
-本轮验证（2026-11-30）：31项离线检查、pip check及原生CLI模拟标定/遥操/三路RGB录制回读通过（2个episode、18帧）。新只读程序真实读取 can0/can1 各 ID1–8 全部成功，共16台；未执行实机运动、设零、参数写入或接口/驱动修改。
+本机独立电机工具位于 `/home/likexuan/Documents/damiao_motor_tests/`，不随本仓库分发：`motor_test.py --mode read --side both`只读两侧ID1–8，`run_both_arms_wiggle.sh`先完成预检，再先左后右逐关节摆动。独立工具中的 `gravity_compensation.py` 是上述模块的启动入口。

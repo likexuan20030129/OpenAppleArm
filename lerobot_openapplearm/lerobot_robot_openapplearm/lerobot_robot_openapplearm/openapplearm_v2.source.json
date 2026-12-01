@@ -6,7 +6,7 @@
   "source_url": "https://raw.githubusercontent.com/enactic/openarm_description/c710e19a4789ff04bae6ae9a04b1aa39130b649f/assets/robot/openarm_v2.0/urdf/example/v2.urdf",
   "fetched_date": "2026-11-24",
   "license": "Apache-2.0 (upstream copyright retained in URDF)",
-  "purpose": "Nominal OpenArm V2 joint names and mechanical limits for SI-unit calibration and application checks.",
+  "purpose": "Nominal OpenArm V2 joint names/limits for SI calibration, plus preserved mass/COM/inertia for Pinocchio gravity-compensation tests.",
   "changes": [
     "Removed visual and collision geometry, ros2_control, transmission and gazebo elements when present.",
     "Preserved all upstream joint names, types, axes, origins, limits, mimic constraints, masses, centers of mass and inertia tensors."

@@ -1,0 +1,11 @@
+# Physical left-arm calibration. Launch only with lerobot-calibrate.
+# Requires can0 UP at 1M/5M and the arm supported at the URDF zero pose.
+robot:
+  type: openapplearm
+  id: follower_left
+  calibration_dir: /home/likexuan/Documents/02-OpenAppleArm_Code/lerobot_openapplearm/calibration
+  buses:
+    left:
+      backend: socketcan
+      channel: can0
+      allow_motion: true

@@ -1,0 +1,193 @@
+--- a/lerobot/motors/damiao/damiao.py
++++ b/lerobot/motors/damiao/damiao.py
+@@ -338,7 +338,9 @@
+             self._send_simple_command(motor, CAN_CMD_SET_ZERO)
+             time.sleep(MEDIUM_TIMEOUT_SEC)
+ 
+-    def _refresh_motor(self, motor: NameOrID) -> can.Message | None:
++    def _refresh_motor(
++        self, motor: NameOrID, timeout: float = SHORT_TIMEOUT_SEC, *, fresh: bool = False
++    ) -> can.Message | None:
+         """Refresh motor status and return the response."""
+         motor_id = self._get_motor_id(motor)
+         recv_id = self._get_motor_recv_id(motor)
+@@ -348,11 +350,16 @@
+         if self.canbus is None:
+             raise RuntimeError("CAN bus is not initialized.")
+ 
++        if fresh:
++            while self.canbus.recv(timeout=0.0) is not None:
++                pass
++        not_before = time.time() if fresh else None
+         self.canbus.send(msg)
+-        return self._recv_motor_response(expected_recv_id=recv_id)
++        return self._recv_motor_response(expected_recv_id=recv_id, timeout=timeout, not_before=not_before)
+ 
+     def _recv_motor_response(
+-        self, expected_recv_id: int | None = None, timeout: float = 0.001
++        self, expected_recv_id: int | None = None, timeout: float = 0.001,
++        *, not_before: float | None = None,
+     ) -> can.Message | None:
+         """
+         Receive a response from a motor.
+@@ -373,6 +380,8 @@
+             while time.time() - start_time < timeout:
+                 msg = self.canbus.recv(timeout=PRECISE_TIMEOUT_SEC)
+                 if msg:
++                    if not_before is not None and msg.timestamp < not_before:
++                        continue
+                     messages_seen.append(f"0x{msg.arbitration_id:02X}")
+                     if expected_recv_id is None or msg.arbitration_id == expected_recv_id:
+                         return msg
+@@ -583,11 +592,22 @@
+             logger.warning(f"Failed to decode response from {motor}: {e}")
+ 
+     @check_if_not_connected
+-    def read(self, data_name: str, motor: str) -> Value:
+-        """Read a value from a single motor. Positions are always in degrees."""
++    def read(
++        self, data_name: str, motor: str, *, timeout: float = SHORT_TIMEOUT_SEC, fresh: bool = False
++    ) -> Value:
++        """Read a single motor, optionally waiting timeout seconds for its reply.
++
++        Positions are always in degrees. Sends one refresh request and waits;
++        the optional timeout does not retry or resend commands.
++        fresh=True discards already queued frames before requesting and ignores
++        frames timestamped before this request. It is not a motor-side sample
++        timestamp or a protocol sequence-number acknowledgement.
++        """
++        if not np.isfinite(timeout) or timeout <= 0:
++            raise ValueError("Read timeout must be finite and positive")
+ 
+         # Refresh motor to get latest state
+-        msg = self._refresh_motor(motor)
++        msg = self._refresh_motor(motor, timeout=timeout, fresh=fresh)
+         if msg is None:
+             motor_id = self._get_motor_id(motor)
+             recv_id = self._get_motor_recv_id(motor)
+@@ -620,18 +640,26 @@
+         data_name: str,
+         motor: str,
+         value: Value,
++        *,
++        velocity: float = 0.0,
++        torque: float = 0.0,
+     ) -> None:
+         """
+         Write a value to a single motor. Positions are always in degrees.
+         Can write 'Goal_Position', 'Kp', or 'Kd'.
+-        """
+-
++
++        For Goal_Position, velocity (deg/s) and feedforward torque (N.m) may
++        be supplied in the same MIT frame. Existing calls keep both at zero.
++        """
++
++        if data_name != "Goal_Position" and (velocity != 0.0 or torque != 0.0):
++            raise ValueError("velocity/torque are only valid for Goal_Position")
+         if data_name in ("Kp", "Kd"):
+             self._gains[motor][data_name.lower()] = float(value)
+         elif data_name == "Goal_Position":
+             kp = self._gains[motor]["kp"]
+             kd = self._gains[motor]["kd"]
+-            self._mit_control(motor, kp, kd, float(value), 0.0, 0.0)
++            self.write_mit(motor, kp, kd, float(value), velocity, torque)
+         else:
+             raise ValueError(f"Writing {data_name} not supported in MIT mode")
+ 
+@@ -701,11 +729,28 @@
+                 logger.warning(f"Packet drop: {motor} (ID: 0x{recv_id:02X}). Using last known state.")
+ 
+     @check_if_not_connected
+-    def sync_write(self, data_name: str, values: dict[str, Value]) -> None:
++    def sync_write(
++        self,
++        data_name: str,
++        values: dict[str, Value],
++        *,
++        velocities: dict[str, float] | None = None,
++        torques: dict[str, float] | None = None,
++    ) -> None:
+         """
+         Write values to multiple motors simultaneously. Positions are always in degrees.
+-        """
+-
++
++        Goal_Position accepts per-motor velocities (deg/s) and feedforward
++        torques (N.m). Omitted entries default to zero on every call.
++        """
++
++        velocities, torques = velocities or {}, torques or {}
++        if (velocities or torques) and data_name != "Goal_Position":
++            raise ValueError("velocities/torques are only valid for Goal_Position")
++        if (velocities.keys() | torques.keys()) - values.keys():
++            raise ValueError("Every velocity/torque must have a matching position")
++        if not all(np.isfinite(float(v)) for v in (*velocities.values(), *torques.values())):
++            raise ValueError("MIT velocity/torque must be finite")
+         if data_name in ("Kp", "Kd"):
+             key = data_name.lower()
+             for motor, val in values.items():
+@@ -724,7 +769,10 @@
+                 kp = self._gains[motor]["kp"]
+                 kd = self._gains[motor]["kd"]
+ 
+-                data = self._encode_mit_packet(motor_type, kp, kd, float(value_degrees), 0.0, 0.0)
++                data = self._encode_mit_packet(
++                    motor_type, kp, kd, float(value_degrees),
++                    float(velocities.get(motor, 0.0)), float(torques.get(motor, 0.0)),
++                )
+                 msg = can.Message(
+                     arbitration_id=motor_id, data=data, is_extended_id=False, is_fd=self.use_can_fd
+                 )
+@@ -742,6 +790,51 @@
+             # Fall back to individual writes
+             for motor, value in values.items():
+                 self.write(data_name, motor, value)
++
++    @check_if_not_connected
++    def write_mit(
++        self,
++        motor: NameOrID,
++        kp: float,
++        kd: float,
++        position_degrees: float,
++        velocity_deg_per_sec: float = 0.0,
++        torque: float = 0.0,
++    ) -> None:
++        """Send one complete MIT command using LeRobot's existing codec.
++
++        Position: degrees; velocity: deg/s; torque: feedforward N.m;
++        kp: N.m/rad; kd: N.m.s/rad. Gains apply to this command only and
++        do not change the gains stored by write('Kp'/'Kd', ...).
++        Native model-range clamping and feedback handling are unchanged.
++        """
++        command = tuple(float(v) for v in (kp, kd, position_degrees, velocity_deg_per_sec, torque))
++        if not all(np.isfinite(v) for v in command):
++            raise ValueError("MIT command values must be finite")
++        self._mit_control(motor, *command)
++
++    @check_if_not_connected
++    def sync_write_mit(
++        self,
++        commands: dict[NameOrID, tuple[float, float, float, float, float]],
++    ) -> None:
++        """Send {motor: (kp, kd, position_deg, velocity_deg_s, torque_Nm)}.
++
++        Uses the existing MIT batch implementation, with per-command gains.
++        It does not enable motors, set zero, or write firmware parameters.
++        A return is not an acknowledgement from every motor; native batch
++        feedback handling may leave cached states unchanged on packet loss.
++        """
++        normalized = {}
++        for motor, values in commands.items():
++            command = tuple(float(v) for v in values)
++            if len(command) != 5 or not all(np.isfinite(v) for v in command):
++                raise ValueError("MIT commands must contain five finite values")
++            name = self._get_motor_name(motor)
++            if name in normalized:
++                raise ValueError(f"Duplicate MIT motor: {name}")
++            normalized[name] = command
++        self._mit_control_batch(normalized)
+ 
+     def read_calibration(self) -> dict[str, MotorCalibration]:
+         """Read calibration data from motors."""

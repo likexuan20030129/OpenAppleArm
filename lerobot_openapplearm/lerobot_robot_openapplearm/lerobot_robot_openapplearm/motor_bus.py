@@ -109,7 +109,7 @@ class MotorBus:
     def connect(self):
         if self.is_connected:raise RuntimeError('Already connected')
         self.native.connect(handshake=False)  # public option: default handshake enables motors
-        try:self.read_positions()
+        try:return self.read_positions()
         except BaseException:
             self.native.disconnect(disable_torque=False)
             raise
@@ -129,7 +129,7 @@ class MotorBus:
         # read() raises when there is no response; batch API can return cached values.
         result={}
         for n in self._names(names):
-            value=float(self.native.read('Present_Position',n))
+            value=float(self.native.read('Present_Position',n,timeout=self.config.state_timeout_s))
             if not math.isfinite(value):raise ValueError(f'{n}: non-finite position')
             result[n]=self.joints[n].direction*(math.radians(value)-self.joints[n].offset_rad)
         return result
@@ -138,10 +138,11 @@ class MotorBus:
         result={}
         for n in self._names(names):
             started=time.monotonic()
-            q=float(self.native.read('Present_Position',n))
-            dq=float(self.native.read('Present_Velocity',n))
-            tau=float(self.native.read('Present_Torque',n))
-            temp=max(float(self.native.read('Temperature_MOS',n)),float(self.native.read('Temperature_Rotor',n)))
+            q=float(self.native.read('Present_Position',n,timeout=self.config.state_timeout_s))
+            dq=float(self.native.read('Present_Velocity',n,timeout=self.config.state_timeout_s))
+            tau=float(self.native.read('Present_Torque',n,timeout=self.config.state_timeout_s))
+            temp=max(float(self.native.read('Temperature_MOS',n,timeout=self.config.state_timeout_s)),
+                     float(self.native.read('Temperature_Rotor',n,timeout=self.config.state_timeout_s)))
             if not all(math.isfinite(v) for v in (q,dq,tau,temp)) or temp>=70:
                 raise RuntimeError(f'{n}: invalid feedback or temperature >=70 C')
             now=time.monotonic()
@@ -173,12 +174,34 @@ class MotorBus:
         if hi-lo<=2*step:raise ValueError('Joint range too small for boundary margin')
         return math.degrees(min(max(raw,lo+step),hi-step))
 
-    def write_positions(self,positions):
+    def write_positions(self,positions,*,velocities=None,torques=None):
+        """Position MIT control, optionally with rad/s and N.m feedforward."""
         self._motion_allowed()
         if not set(positions).issubset(self.enabled_by_us):raise PermissionError('Enable only the selected joints before writing goals')
         goals={n:self._goal(n,float(q)) for n,q in positions.items()}
-        self.native.sync_write('Goal_Position',goals)
+        velocities,torques=velocities or {},torques or {}
+        if (velocities.keys()|torques.keys())-positions.keys():
+            raise ValueError('Every velocity/torque must have a matching position')
+        if velocities or torques:
+            self.native.sync_write('Goal_Position',goals,
+                velocities={n:math.degrees(self.joints[n].direction*float(v)) for n,v in velocities.items()},
+                torques={n:self.joints[n].direction*float(v) for n,v in torques.items()})
+        else:
+            self.native.sync_write('Goal_Position',goals)
         return dict(positions)
+
+    def write_mit(self,commands):
+        """Send {joint: (kp, kd, position_rad, velocity_rad_s, torque_Nm)}."""
+        self._motion_allowed()
+        if not set(commands).issubset(self.enabled_by_us):
+            raise PermissionError('Enable only the selected joints before writing MIT commands')
+        native={}
+        for name,(kp,kd,q,dq,tau) in commands.items():
+            if not all(math.isfinite(v) for v in (kp,kd,q,dq,tau)) or not 0<=kp<=500 or not 0<=kd<=5:
+                raise ValueError('Invalid MIT command')
+            spec=self.joints[name]
+            native[name]=(kp,kd,self._goal(name,q),math.degrees(spec.direction*dq),spec.direction*tau)
+        self.native.sync_write_mit(native)
 
     def enable(self,names=None):
         self._motion_allowed()
@@ -218,7 +241,8 @@ class MotorBus:
         self._motion_allowed()
         if self.needs_disable:raise RuntimeError('Disable all selected motors before calibration')
         self.native.set_zero_position(name)
-        raw=math.radians(float(self.native.read('Present_Position',name)))
+        time.sleep(.1)  # Let the zero command settle before the first readback.
+        raw=math.radians(float(self.native.read('Present_Position',name,timeout=self.config.state_timeout_s)))
         if not math.isfinite(raw) or abs(raw)>.02:raise RuntimeError('Zero readback failed')
         self.joints[name].offset_rad=0.
 

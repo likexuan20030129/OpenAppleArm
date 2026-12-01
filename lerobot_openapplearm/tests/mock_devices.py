@@ -24,6 +24,7 @@ class MockDamiaoMotorsBus:
         self.is_connected = False
         self.positions = {name: 0. for name in motors}
         self.velocities = {name: 0. for name in motors}
+        self.torques = {name: 0. for name in motors}
         self.temperatures = {name: 25. for name in motors}
         self.enabled = set()
         self.gains = {name: {'Kp': 10., 'Kd': .5} for name in motors}
@@ -55,7 +56,7 @@ class MockDamiaoMotorsBus:
         if disable_torque:self.disable_torque()
         self.is_connected = False
 
-    def read(self, data_name, motor):
+    def read(self, data_name, motor, *, timeout=None, fresh=False):
         self.log('read', data_name, motor)
         if not self.is_connected:raise RuntimeError('Disconnected mock')
         if motor in self.missing:raise ConnectionError(f'{motor}: no response')
@@ -65,21 +66,33 @@ class MockDamiaoMotorsBus:
             side_negative = motor.startswith('right_') and motor.endswith('gripper')
             self.positions[motor] = (-1 if side_negative else 1)*math.degrees(.025*(1-math.cos(.6*elapsed)))
         return {'Present_Position': self.positions[motor],
-                'Present_Velocity': self.velocities[motor], 'Present_Torque': 0.,
+                'Present_Velocity': self.velocities[motor], 'Present_Torque': self.torques[motor],
                 'Temperature_MOS': self.temperatures[motor],
                 'Temperature_Rotor': self.temperatures[motor]}[data_name]
 
-    def write(self, data_name, motor, value):
+    def write(self, data_name, motor, value, *, velocity=0., torque=0.):
         self.log('write', data_name, motor, value)
         if not self.is_connected:raise RuntimeError('Disconnected mock')
         if data_name in ('Kp', 'Kd'):self.gains[motor][data_name] = value
         elif data_name == 'Goal_Position':
+            self.velocities[motor],self.torques[motor]=velocity,torque
             if motor in self.enabled and motor not in self.frozen:self.positions[motor] = value
         else:raise ValueError(f'Unsupported public write: {data_name}')
 
-    def sync_write(self, data_name, values):
+    def sync_write(self, data_name, values, *, velocities=None, torques=None):
         self.log('sync_write', data_name, dict(values))
-        for name,value in values.items():self.write(data_name,name,value)
+        for name,value in values.items():
+            self.write(data_name,name,value,velocity=(velocities or {}).get(name,0.),torque=(torques or {}).get(name,0.))
+
+    def write_mit(self, motor, kp, kd, position_degrees, velocity_deg_per_sec=0., torque=0.):
+        self.log('write_mit',motor,kp,kd,position_degrees,velocity_deg_per_sec,torque)
+        self.velocities[motor],self.torques[motor]=velocity_deg_per_sec,torque
+        if kp and motor in self.enabled and motor not in self.frozen:
+            self.positions[motor]=position_degrees
+
+    def sync_write_mit(self, commands):
+        self.log('sync_write_mit',dict(commands))
+        for name,values in commands.items():self.write_mit(name,*values)
 
     def enable_torque(self, motors=None, num_retry=0):
         names = self.names(motors)

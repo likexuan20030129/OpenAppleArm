@@ -17,4 +17,4 @@ where = ["."]
 include = ["lerobot_robot_openapplearm*"]
 
 [tool.setuptools.package-data]
-lerobot_robot_openapplearm = ["*.urdf", "*.source.json"]
+lerobot_robot_openapplearm = ["*.urdf", "*.source.json", "gravity_settings.json"]

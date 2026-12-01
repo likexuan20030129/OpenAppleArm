@@ -90,21 +90,17 @@ class CalibrationMixin:
                 raise RuntimeError("Calibration cancelled before zero command")
             spec.direction, spec.offset_rad = 1, 0.0
             bus.set_zero(name)
-            time.sleep(0.1)
-            zero = bus.read_states()[name].position
-            if abs(zero) > 0.02:
-                raise RuntimeError(f"{name}: zero verification failed ({zero} rad)")
             probe_sign = -1 if spec.max_rad <= 0 else 1
             probe_direction = "positive" if probe_sign > 0 else "negative"
             input(f"{name}: move a small distance in the agreed {probe_direction} URDF direction, then ENTER: ")
-            positive = bus.read_states()[name].position
+            positive = bus.read_positions([name])[name]
             if abs(positive) < 0.01:
                 raise ValueError("Direction measurement is too small")
             direction = 1 if positive * probe_sign > 0 else -1
             input(f"{name}: move manually to the first allowed endpoint, then ENTER: ")
-            first = direction * bus.read_states()[name].position
+            first = direction * bus.read_positions([name])[name]
             input(f"{name}: move manually to the other allowed endpoint, then ENTER: ")
-            second = direction * bus.read_states()[name].position
+            second = direction * bus.read_positions([name])[name]
             low, high = sorted((first, second))
             if probe_sign < 0:
                 high = min(0.0, high)  # Keep a negative-only joint inside its zero stop.
@@ -166,15 +162,18 @@ class OpenAppleArmRobot(CalibrationMixin, Robot):
         if self._connected:raise RuntimeError('Robot already connected')
         self._fault=None
         try:
-            for bus in self.buses.values():bus.connect()
+            self._target={}
+            for bus in self.buses.values():self._target.update(bus.connect())
             self._connected=True
             if calibrate and not self.is_calibrated:
                 raise RuntimeError('Run lerobot-calibrate explicitly before physical control')
-            self._target=self._read_positions()
             for n,q in self._target.items():
                 spec=self._joint_specs[n]
                 tolerance=self.buses[n.split('_')[0]].position_lsb(n)
-                if not spec.min_rad-tolerance<=q<=spec.max_rad+tolerance:
+                # lerobot-calibrate connects with calibrate=False before the
+                # encoder zero is established. Old zero-based limits cannot
+                # gate that passive connection; motion connections still check.
+                if calibrate and not spec.min_rad-tolerance<=q<=spec.max_rad+tolerance:
                     raise ValueError(f'{n}: measured pose outside calibrated limits')
                 self._target[n]=min(max(q,spec.min_rad),spec.max_rad)
             for cam in self.cameras.values():cam.connect()
@@ -219,11 +218,17 @@ class OpenAppleArmRobot(CalibrationMixin, Robot):
                 except Exception as exc:failures.append(str(exc))
         if failures:raise RuntimeError(f'{error}; disable commands failed: {failures}') from error
 
-    def send_action(self,action):
+    def send_action(self,action,*,velocities=None,torques=None):
+        """Position actions, optionally with joint rad/s and N.m feedforward."""
         if not self.is_connected:raise RuntimeError('Robot is disconnected')
         if not self._can_drive:raise PermissionError('Physical control requires calibration and allow_motion')
         if self._fault is not None:raise RuntimeError(f'Controller stopped: {self._fault}')
         if set(action)!=set(self.action_features):raise ValueError('Provide exactly every selected .pos action')
+        velocities,torques=velocities or {},torques or {}
+        if (velocities.keys()|torques.keys())-set(self.joint_names):
+            raise ValueError('Unknown joint in velocity/torque commands')
+        if not all(math.isfinite(v) for v in (*velocities.values(),*torques.values())):
+            raise ValueError('Velocity/torque must be finite')
         target={n:float(action[f'{n}.pos']) for n in self.joint_names}
         for n,q in target.items():
             spec=self._joint_specs[n]
@@ -232,7 +237,12 @@ class OpenAppleArmRobot(CalibrationMixin, Robot):
             if abs(q-self._target[n])>self.config.max_target_step_rad:
                 raise ValueError(f'{n}: target jump exceeds max_target_step_rad')
         try:
-            for bus in self.buses.values():bus.write_positions({n:target[n] for n in bus.joints})
+            for bus in self.buses.values():
+                kwargs={}
+                if velocities or torques:
+                    kwargs=dict(velocities={n:v for n,v in velocities.items() if n in bus.joints},
+                                torques={n:v for n,v in torques.items() if n in bus.joints})
+                bus.write_positions({n:target[n] for n in bus.joints},**kwargs)
         except BaseException as exc:
             self._stop(exc)
             raise
