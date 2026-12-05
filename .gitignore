@@ -1,6 +1,7 @@
 .venv/
 .hf/
 OpenAppleArm_Dataset/
+outputs/
 **/__pycache__/
 *.py[cod]
 *.egg-info/

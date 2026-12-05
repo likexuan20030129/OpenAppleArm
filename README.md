@@ -13,6 +13,8 @@ source .venv/bin/activate
 
 环境固定为Python 3.12、LeRobot 0.7.0、python-can 4.6.1、Pinocchio 4.0.0。安装脚本会应用[达妙MIT接口补丁](patches/README.md)，保留并备份原驱动源码。
 
+本机原生 `openarm_leader`/`bi_openarm_leader` 的默认电机ID1–8全部为DM-H3510，由同一安装脚本应用主臂配置补丁；仍使用官方 `lerobot-calibrate --teleop.type=openarm_leader` 入口。
+
 当前Dual模块由用户确认使用1004固件，can0接左臂、can1接右臂。接口需要配置时，在系统终端执行：
 
 ```bash
@@ -20,6 +22,21 @@ lerobot-setup-can --mode=setup --interfaces=can0,can1
 ```
 
 使用CAN-FD仲裁1M/数据5M；电机已在上位机配置MIT模式，程序不改电机通信参数。
+
+## MIT 映射参数
+
+PMAX、VMAX、TMAX分别决定MIT位置、速度和前馈力矩的编码幅值，软件与每台电机内的设置必须对应；它们不是机械软限位、速度保护阈值或额定力矩。LeRobot的原生接口传入度/度每秒，编码前换算成rad/rad每秒。
+
+当前在用型号的驱动预设（来自LeRobot `MOTOR_LIMIT_PARAMS`，不是硬件读回）：
+
+| 型号 | PMAX（rad） | VMAX（rad/s） | TMAX（N·m） | 用途 |
+| --- | ---: | ---: | ---: | --- |
+| dm8009 | 12.5 | 45 | 54 | 左右从臂J1–J2 |
+| dm4340 | 12.5 | 8 | 28 | 左右从臂J3–J4 |
+| dm4310 | 12.5 | 30 | 10 | 左右从臂J5–J7、夹爪 |
+| dmh3510 | 12.5 | 280 | 1 | 左右主臂ID1–8 |
+
+2026-12-05用户确认：左J4的TMAX映射参数设置高了10倍，校正后重力补偿恢复正常。忽略量化时，电机还原的前馈约为 `软件请求前馈 × 电机TMAX / 软件TMAX`；通信正常、零位静止或左右URDF一致，都不能证明幅值配置正确。遇到类似问题应先逐台核对上下位机的PMAX/VMAX/TMAX及单位，再排查方向、模型或增益。
 
 ## 重力补偿
 
@@ -32,6 +49,9 @@ python -m lerobot_robot_openapplearm.gravity_compensation --inspect --side left
 
 # 实机控制：使能左臂ID1–7，Ctrl+C退出并尝试失能
 python -m lerobot_robot_openapplearm.gravity_compensation --side left
+
+# 双臂同时补偿：左臂can0、右臂can1
+python -m lerobot_robot_openapplearm.gravity_compensation --side both
 ```
 
 默认Kp=0、Kd=0.2、全量前馈g(q)、请求100Hz、不缓升；左右臂使用相同默认参数。`--side right/both`选择右臂/双臂，`--duration 10`运行10秒，`--kp 5`叠加启动姿态保持。夹爪ID8不读取、不动作，模型夹爪角默认为0。
@@ -40,20 +60,29 @@ python -m lerobot_robot_openapplearm.gravity_compensation --side left
 
 程序保留角度软限位：J4默认约0–140°，边界内5°逐渐削弱向外前馈，越界超过0.5°退出。预测速度超限退出已取消。软限位受循环时延影响，不是机械止挡；前馈上限不包括电机内部PD项或实测总力矩。
 
-读取通过公开 `read(timeout=.35, fresh=True)` 请求反馈；日志显示最终坐标映射、模型力矩、请求力矩和限位状态。请求力矩不等于实测输出，fresh也不提供电机侧采样时间或协议序号确认。
+读取通过公开 `read_state(timeout=.35, fresh=True)`，每关节一次请求取得同一帧的位置、速度、反馈力矩、MOS温度及转子温度。每轮仍用主动读取的姿态计算重力；随后 `sync_write_mit(..., return_feedback=True)` 返回MIT命令期间收到的反馈，无需为每个字段再发送请求。
+
+终端默认按关节分行显示表格，每0.5秒输出一次。`q_urdf`（原表头`q_model`，JSON中仍为`q_deg`）是指令前读取的反馈角度换算到URDF坐标，表示模型输入，不是预测角或目标角；`g_joint`是模型输出的重力矩。`q_motor/dq_motor/tau_fb`是电机坐标中的反馈角度/速度/力矩，`ff_motor`是发送的前馈命令。`src=mit`表示MIT期间收到的新回包；缺包时使用本轮主动读取的完整反馈并标为`read`，不沿用上一轮缓存。`MOS/rot`为两路温度，`limit/cap`为前馈边界削弱/限幅状态，异常时`above/below`表示最后读取的角度已超出上下界。启动时另外打印增益、方向、偏置和范围；异常退出前打印最后一份完整反馈及最后计划的命令。
+
+`--log-period 0.1`提高打印频率，`--output-format json`保留结构化日志。`tau_fb`仍按驱动型号的名义量程解码，不是独立力矩传感器；前馈请求、反馈遥测和电机侧执行确认含义不同。fresh和MIT回包过滤均只排除主机已排队/较早的帧，不提供电机侧采样时间或协议序号确认。
 
 ## 插件与标定
 
 [插件说明](lerobot_openapplearm/README.md)包含API、标定、相机及CLI入口。插件对外使用rad、rad/s、N·m，原生电机API使用度、度/秒、N·m。
 
-官方OpenArm标定完成硬件设零，但不会测量每个关节的方向和实际端点；默认±90°字段不是实测软限位，也不能直接作为本插件的SI标定文件。运动所需的坐标映射和范围须与实际装配匹配。
+主程序默认读取官方OpenArm标定目录：从臂ID `my_openarm_follower`，主臂ID `my_openarm_leader`，各读取 `<id>_left.json`、`<id>_right.json`。目录、分侧ID和标定命令见[插件说明](lerobot_openapplearm/README.md#标定与cli)。
+
+官方标定只记录硬件设零，默认±90°字段不是实测软限位。主程序继续使用配置中的SI方向、偏置和限位；旧自定义标定可显式选择 `calibration_format: si`。运动所需的坐标映射和范围须与实际装配匹配。
+
+本机补丁使原生OpenArm主/从臂的普通 `connect()` 不再自动标定或设零；缺少标定时提示先运行 `lerobot-calibrate`。显式标定入口保留设零，单臂和双臂均适用。普通连接仍沿用原生使能/配置流程，不是只读入口。
+
+主程序按LeRobot自定义硬件规范提供 `Robot`/`Teleoperator` 插件，数据采集、训练、部署分别使用原生 `lerobot-record`、`lerobot-train`、`lerobot-rollout`。运行命令与检查点要求见[插件工作流说明](lerobot_openapplearm/README.md#数据采集训练与部署)。
 
 ## 当前调试状态
 
-- 用户报告两臂通信通过、官方双臂标定完成，右臂重力补偿正常。
-- 左J4仍有自行正向弯曲问题，根因待查。手动按URDF正向弯曲时反馈为+24.2066°，程序保持direction=+1。
-- 当前代码使用全量补偿、无左臂特殊倍率、无预测速度退出；该版本尚未完成实机运动验收。
-- 离线回归、虚拟CAN、只读预览及模拟录制回读已验证；这些结果不代表左J4问题已经解决。
+- 用户确认两臂通信与官方标定已完成；右臂重力补偿正常，左J4在校正TMAX后也恢复正常。未为左臂增加单独倍率或修改URDF方向。
+- Linux DMTool 2.2.2.2在本机遗漏gsusb转换器；修复USB权限后，官方2.1.9.4已验证可发现设备。本机入口为 `/home/likexuan/.local/bin/dmtool-gsusb`。
+- 离线回归、虚拟CAN、模拟采集/视频回读及原生策略流程已验证；测试模型只用于接通流程，不代表任务效果或实机策略部署验收。
 
 ## 验证
 

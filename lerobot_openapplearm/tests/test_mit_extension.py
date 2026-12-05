@@ -20,7 +20,7 @@ from lerobot.motors.damiao import DamiaoMotorsBus
 from lerobot_robot_openapplearm.config_robot import DEFAULT_JOINT_NAMES, DEFAULT_URDF
 from lerobot_robot_openapplearm.gravity_compensation import (
     DEFAULT_SETTINGS, GravityModel, check_position_limits, limit_feedforward, load_control_settings,
-    load_joints, main, mit_commands, parser, ramp_scale, run_control,
+    load_joints, main, mit_commands, parser, ramp_scale, read_feedback, feedback_positions, report, run_control,
 )
 from lerobot_robot_openapplearm.motor_bus import BusConfig, JointSpec, MotorBus
 from mock_devices import MockDamiaoMotorsBus as Fake
@@ -35,6 +35,14 @@ def decode_command(msg, tmax=10., vmax=30.):
     kd = ((d[5] << 4) | (d[6] >> 4))*5./4095
     tau = (((d[6] & 15) << 8) | d[7])*(2*tmax)/4095-tmax
     return kp, kd, q, dq, tau
+
+
+def feedback_frame(motor_id=1, q=.4, dq=-.6, tau=1.5, tmax=10., vmax=30.):
+    p = round((q+12.5)*65535/25.)
+    v = round((dq+vmax)*4095/(2*vmax))
+    t = round((tau+tmax)*4095/(2*tmax))
+    return can.Message(arbitration_id=0x10+motor_id, is_extended_id=False, is_fd=True,
+                       data=[motor_id, p>>8, p&255, v>>4, ((v&15)<<4)|(t>>8), t&255, 32, 29])
 
 
 class NativeMitTests(unittest.TestCase):
@@ -106,6 +114,88 @@ class NativeMitTests(unittest.TestCase):
         self.assertEqual((a.arbitration_id, b.arbitration_id), (1, 2))
         self.assertAlmostEqual(decode_command(a)[-1], -3., delta=.005)
         self.assertAlmostEqual(decode_command(b, tmax=28., vmax=8.)[-1], 12., delta=.014)
+
+    def test_receiver_tmax_mismatch_scales_the_same_torque_command(self):
+        self.bus.write_mit('j2', 0., 0., 0., torque=4.)
+        frame = self.frame()
+        nominal = decode_command(frame, tmax=28., vmax=8.)[-1]
+        wrong_receiver = decode_command(frame, tmax=280., vmax=8.)[-1]
+        self.assertAlmostEqual(nominal, 4., delta=.014)
+        self.assertAlmostEqual(wrong_receiver, nominal*10., delta=1e-12)
+
+    def test_read_state_gets_all_five_fields_with_one_request(self):
+        requests = []
+        def reply():
+            requests.append(self.peer.recv(.2))
+            self.peer.send(feedback_frame())
+        worker = Thread(target=reply)
+        worker.start()
+        try:
+            state = self.bus.read_state(1, timeout=.2, fresh=True)
+        finally:
+            worker.join(.5)
+        self.assertEqual(len(state), 5)
+        self.assertAlmostEqual(state['position'], math.degrees(.4), delta=.012)
+        self.assertAlmostEqual(state['velocity'], math.degrees(-.6), delta=.43)
+        self.assertAlmostEqual(state['torque'], 1.5, delta=.003)
+        self.assertEqual((state['temp_mos'], state['temp_rotor']), (32., 29.))
+        self.assertEqual(requests[0].arbitration_id, 0x7ff)
+        self.assertIsNone(self.peer.recv(.001))
+        with self.assertRaises(ConnectionError):
+            self.bus.read_state('j1', timeout=.002, fresh=True)
+
+    def test_mit_returns_new_frame_without_refresh_or_cached_missing_joint(self):
+        self.peer.send(feedback_frame(q=-1.))  # queued old state must be discarded
+        commands = []
+        def reply():
+            commands.extend([self.peer.recv(.2), self.peer.recv(.2)])
+            self.peer.send(feedback_frame(q=.7))  # j2 deliberately does not reply
+        worker = Thread(target=reply)
+        worker.start()
+        try:
+            with patch('lerobot.motors.damiao.damiao.SHORT_TIMEOUT_SEC', .05):
+                states = self.bus.sync_write_mit({'j1': (0, .2, 0, 0, 1), 'j2': (0, .2, 0, 0, 1)},
+                                                 return_feedback=True)
+        finally:
+            worker.join(.5)
+        self.assertEqual(set(states), {'j1'})
+        self.assertAlmostEqual(states['j1']['position'], math.degrees(.7), delta=.012)
+        self.assertEqual([m.arbitration_id for m in commands], [1, 2])
+        self.assertIsNone(self.peer.recv(.001))  # no extra refresh request
+        self.assertEqual(self.bus.sync_write_mit({}, return_feedback=True), {})
+        self.assertIsNone(self.bus.sync_write_mit({}))  # legacy return unchanged
+
+    def test_invalid_state_is_not_replaced_with_cached_state(self):
+        def reply():
+            self.peer.recv(.2)
+            self.peer.send(can.Message(arbitration_id=0x11, data=[1, 2], is_extended_id=False))
+        worker = Thread(target=reply)
+        worker.start()
+        try:
+            with self.assertRaisesRegex(ValueError, 'Invalid state'):
+                self.bus.read_state('j1', timeout=.2)
+        finally:
+            worker.join(.5)
+
+    def test_single_mit_optional_feedback_and_legacy_return(self):
+        def reply():
+            self.peer.recv(.2)
+            self.peer.send(feedback_frame())
+        worker=Thread(target=reply)
+        worker.start()
+        receive=self.bus._recv_motor_response
+        try:
+            # Give the test thread scheduling time; actual CAN defaults stay unchanged.
+            with patch.object(self.bus, '_recv_motor_response',
+                              side_effect=lambda **kw:receive(timeout=.1, **kw)):
+                state=self.bus.write_mit('j1',0.,.2,0.,return_feedback=True)
+        finally:
+            worker.join(.5)
+        self.assertAlmostEqual(state['torque'],1.5,delta=.003)
+        self.assertIsNone(self.peer.recv(.001))
+        self.assertIsNone(self.bus.write_mit('j1',0.,.2,0.,return_feedback=True))
+        self.assertEqual(self.frame().arbitration_id,1)
+        self.assertIsNone(self.bus.write_mit('j1',0.,.2,0.))
 
     def test_extended_position_write_resets_feedforward_on_next_legacy_call(self):
         self.bus.write('Goal_Position', 'j1', 20., velocity=30., torque=2.)
@@ -247,6 +337,65 @@ class GravityTests(unittest.TestCase):
         self.assertEqual(controls['right_joint_4'],dict(kp=0.,kd=.2,torque_scale=1.,max_torque_nm=28.))
         self.assertEqual(parser().parse_args([]).ramp_seconds,0.)
 
+    def test_full_feedback_preserves_motor_coordinates_and_joint_mapping(self):
+        specs = load_joints(('left',))
+        specs['left_joint_1'].direction = -1
+        specs['left_joint_1'].offset_rad = .3
+        bus = Fake('mock', specs)
+        bus.connect(handshake=False)
+        bus.positions['left_joint_1'] = math.degrees(.5)
+        bus.velocities['left_joint_1'] = 20.
+        bus.torques['left_joint_1'] = -1.2
+        feedback = read_feedback({'left':bus})
+        positions = feedback_positions(feedback, specs)
+        self.assertAlmostEqual(positions['left_joint_1'], -.2)
+        self.assertEqual(feedback['left_joint_1']['velocity'], 20.)
+        self.assertEqual(feedback['left_joint_1']['torque'], -1.2)
+        reads = [c for c in bus.calls if c[0] == 'read_state']
+        self.assertEqual(len(reads), 7)
+        self.assertTrue(all(c[2:] == (.35, True) for c in reads))
+        commands = mit_commands(specs, dict.fromkeys(specs, 1.), positions, 0, .2, 1.)
+        payload = json.loads(report(positions, dict.fromkeys(specs, 1.), commands,
+                                    feedback=feedback, sources=dict.fromkeys(specs,'read')))
+        row = payload['joints']['left_joint_1']
+        self.assertEqual(row['motor_torque_nm'], -1.2)
+        self.assertEqual(row['feedback_source'], 'read')
+        self.assertEqual(row['temp_mos_c'], 25.)
+
+    def test_table_and_json_distinguish_mit_reply_from_current_read(self):
+        specs = load_joints(('left',))
+        positions = dict.fromkeys(specs, 0.)
+        gravity = self.model.torques(positions)
+        commands = mit_commands(specs, gravity, positions, 0, .2, 1.)
+        feedback = {n:dict(position=1.,velocity=2.,torque=3.,temp_mos=26.,temp_rotor=24.) for n in specs}
+        sources = dict.fromkeys(specs, 'mit')
+        sources['left_joint_4'] = 'read'
+        table = report(positions,gravity,commands,feedback=feedback,sources=sources,output_format='table')
+        self.assertIn('dq_motor',table)
+        self.assertIn('tau_fb',table)
+        self.assertIn('26/24',table)
+        self.assertEqual(len([s for s in table.splitlines() if s.startswith('left_joint_')]),7)
+        offline = json.loads(report(positions,gravity,commands))
+        self.assertIsNone(offline['joints']['left_joint_4']['motor_torque_nm'])
+
+    def test_command_reply_is_logged_and_missing_reply_uses_current_read(self):
+        class PartialReplyBus(Fake):
+            def sync_write_mit(self, commands, *, return_feedback=False):
+                result = super().sync_write_mit(commands, return_feedback=return_feedback)
+                if return_feedback:
+                    result['left_joint_1']['torque'] = 2.345
+                    del result['left_joint_4']
+                return result
+        args=parser().parse_args(['--duration','.002','--output-format','json'])
+        specs=load_joints(('left',))
+        model=GravityModel(DEFAULT_URDF,{n:DEFAULT_JOINT_NAMES[n] for n in specs})
+        with self.assertLogs('lerobot_robot_openapplearm.gravity_compensation',level='INFO') as logs:
+            run_control(args,specs,model,bus_factory=PartialReplyBus)
+        record=json.loads(next(r.getMessage() for r in logs.records if '"phase": "control"' in r.getMessage()))
+        self.assertEqual(record['joints']['left_joint_1']['motor_torque_nm'],2.345)
+        self.assertEqual(record['joints']['left_joint_1']['feedback_source'],'mit')
+        self.assertEqual(record['joints']['left_joint_4']['feedback_source'],'read')
+
     def test_soft_limit_fades_only_outward_torque_in_joint_coordinates(self):
         name='left_joint_4'
         specs={name:JointSpec(4,20,'dm4340',-1,0.,0.,math.radians(100.))}
@@ -319,11 +468,17 @@ class GravityTests(unittest.TestCase):
         self.assertEqual(batch['left_joint_4'][1],.2)
 
     def test_readonly_inspect_never_sends_enable_mit_or_disable(self):
-        args=parser().parse_args(['--side','both','--inspect'])
-        with contextlib.redirect_stdout(io.StringIO()):
+        args=parser().parse_args(['--side','both','--inspect','--output-format','json'])
+        output=io.StringIO()
+        with contextlib.redirect_stdout(output):
             run_control(args,self.specs,self.model,bus_factory=Fake)
+        record=json.loads(output.getvalue())
+        self.assertEqual(record['phase'],'inspect (not sent)')
+        self.assertEqual(len(record['joints']),14)
+        self.assertEqual(record['joints']['left_joint_4']['feedback_source'],'read')
+        self.assertEqual(record['joints']['left_joint_4']['temp_rotor_c'],25.)
         for bus in Fake.instances:
-            self.assertTrue(all(c[0] in ('connect','read','disconnect') for c in bus.calls))
+            self.assertTrue(all(c[0] in ('connect','read_state','disconnect') for c in bus.calls))
             self.assertFalse(bus.is_connected)
 
     def test_out_of_range_start_is_rejected_before_enable_or_mit(self):
@@ -337,21 +492,26 @@ class GravityTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'outside soft limits'):
             run_control(args,specs,model,bus_factory=factory)
         bus=Fake.instances[-1]
-        self.assertTrue(all(c[0] in ('connect','read','disconnect') for c in bus.calls))
+        self.assertTrue(all(c[0] in ('connect','read_state','disconnect') for c in bus.calls))
 
     def test_boundary_crossing_midloop_disables_owned_motors(self):
         def factory(**kwargs):
             bus=Fake(**kwargs)
             def cross_limit(obj,event):
-                if obj.enabled and event==('read','Present_Position','left_joint_4'):
+                if obj.enabled and event==('read_state','left_joint_4',.35,True):
                     obj.positions['left_joint_4']=200.
             bus.on_call=cross_limit
             return bus
         args=parser().parse_args(['--duration','.01'])
         specs=load_joints(('left',))
         model=GravityModel(DEFAULT_URDF,{n:DEFAULT_JOINT_NAMES[n] for n in specs})
-        with self.assertRaisesRegex(RuntimeError,'outside soft limits'):
-            run_control(args,specs,model,bus_factory=factory)
+        with self.assertLogs('lerobot_robot_openapplearm.gravity_compensation',level='ERROR') as logs:
+            with self.assertRaisesRegex(RuntimeError,'outside soft limits'):
+                run_control(args,specs,model,bus_factory=factory)
+        self.assertIn('error: last complete feedback',logs.output[-1])
+        self.assertIn('200.000',logs.output[-1])
+        j4_row=next(line for line in logs.output[-1].splitlines() if line.startswith('left_joint_4'))
+        self.assertIn('above',j4_row)
         self.assertFalse(Fake.instances[-1].enabled)
         self.assertFalse(Fake.instances[-1].is_connected)
 
@@ -359,7 +519,7 @@ class GravityTests(unittest.TestCase):
         def factory(**kwargs):
             bus=Fake(**kwargs)
             def move(obj,event):
-                if obj.enabled and event==('read','Present_Position','left_joint_4'):
+                if obj.enabled and event==('read_state','left_joint_4',.35,True):
                     obj.positions['left_joint_4']=25.
             bus.on_call=move
             return bus
@@ -400,7 +560,7 @@ class GravityTests(unittest.TestCase):
         output = io.StringIO()
         with patch('lerobot_robot_openapplearm.gravity_compensation.run_control', side_effect=AssertionError('CAN opened')):
             with contextlib.redirect_stdout(output):
-                main(['--offline', '--side', 'both', '--pose-deg', '0', '-30', '0', '45', '0', '0', '0'])
+                main(['--offline', '--output-format', 'json', '--side', 'both', '--pose-deg', '0', '-30', '0', '45', '0', '0', '0'])
         data = json.loads(output.getvalue())
         self.assertEqual(len(data['joints']), 14)
         self.assertFalse(Fake.instances)

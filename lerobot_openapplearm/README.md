@@ -13,19 +13,34 @@
 
 只读连接使用 `connect(handshake=False)`，退出使用 `disconnect(disable_torque=False)`。原生批量读取丢包时可能返回缓存，不能据此判断全部电机通信通过；公开API没有硬件使能位或电机采样时间。
 
+插件完整状态读取使用公开`read_state(..., fresh=True)`，每关节一帧取得位置、速度、力矩和两路温度，避免逐字段重复请求。MIT的PMAX/VMAX/TMAX必须与电机端对应，映射预设及左J4的TMAX十倍配置错误案例见[根目录说明](../README.md#mit-映射参数)。
+
 ## 标定与CLI
 
-本插件的交互标定逐关节执行硬件设零、方向确认和端点采集，完成后保存SI标定；`.pending`表示未完成。此前实机流程未完整结束，不能把未保存的数据当成有效标定。
+主程序默认 `calibration_format: lerobot`，从官方目录读取每侧8电机的零点记录：
+
+| 设备 | 主程序ID | 默认目录 | 文件名 |
+|---|---|---|---|
+| 从臂 | `my_openarm_follower` | `~/.cache/huggingface/lerobot/calibration/robots/openarm_follower/` | `my_openarm_follower_left.json`、`my_openarm_follower_right.json` |
+| 主臂 | `my_openarm_leader` | `~/.cache/huggingface/lerobot/calibration/teleoperators/openarm_leader/` | `my_openarm_leader_left.json`、`my_openarm_leader_right.json` |
+
+目录随LeRobot的 `HF_LEROBOT_CALIBRATION` 设置变化，也可用 `calibration_dir` 显式覆盖。单侧运行同样读取 `<id>_<side>.json`，只要求所选侧文件存在。双臂官方标定的ID填表中的基础名；分侧调用官方单臂标定时，ID分别加 `_left`、`_right`。
+
+官方JSON不测方向或真实限位，主程序只读取零点记录及核对电机ID，继续使用配置中的SI方向、偏置和URDF/配置限位；不会套用JSON的默认±90°范围。普通连接不设零，旧的未分侧文件不会自动充当双臂记录。
 
 ```bash
-lerobot-calibrate --robot.type=openapplearm --robot.id=follower_left --robot.buses='{"left":{"channel":"can0","allow_motion":true}}'
+lerobot-calibrate --robot.type=bi_openarm_follower --robot.id=my_openarm_follower \
+    --robot.left_arm_config.port=can0 --robot.left_arm_config.side=left \
+    --robot.right_arm_config.port=can1 --robot.right_arm_config.side=right
 lerobot-teleoperate --config_path=实际遥操配置.yaml
 lerobot-record --config_path=实际录制配置.yaml
 ```
 
-官方 `openarm_follower` 标定与本插件的SI标定格式不同：它设零后保存固定方向/范围字段，不会自动测得真实方向和软件限位。普通连接、只读和重力补偿不设零。
+主臂使用 `bi_openarm_leader`、`--teleop.id=my_openarm_leader`，接口按主臂实际接线填写。官方标定会实际设零，须按提示摆好零姿态。
 
-`configs/teleoperate.yaml`、`configs/record.yaml`是模拟配置，只通过下面的测试入口注册模拟电机和相机：
+旧SI流程仍可通过 `calibration_format: si` 使用：本插件交互采集零位、方向和端点，保存 `<id>.json`；`.pending`表示未完成。`configs/calibrate_left.yaml`保留此模式。官方格式模式不通过本插件写文件，以免覆盖官方记录。
+
+`configs/teleoperate.yaml`、`configs/record.yaml`是显式SI模式的模拟配置，只通过下面的测试入口注册模拟电机和相机：
 
 ```bash
 python lerobot_openapplearm/tests/check_hardware.py --mock-flow
@@ -35,4 +50,24 @@ python lerobot_openapplearm/tests/check_hardware.py --mock-flow
 
 使用LeRobot相机工厂，支持OpenCV RGB和RealSense RGB/深度。硬件配置填写实际设备号或RealSense序列号；模拟流程验证三路RGB录制和PyAV回读。
 
-当前重力补偿默认全量g(q)、Kp0/Kd0.2、不缓升，保留角度软限位，已取消预测速度超限退出。用户实测右臂正常，左J4自行弯曲的问题仍待确认；没有完成当前版本的实机运动验收。
+## 数据采集、训练与部署
+
+本项目通过可安装的 `lerobot_robot_openapplearm` 和 `lerobot_teleoperator_openapplearm` 包接入官方工厂。机器人继承 `Robot`，主臂继承 `Teleoperator`；实现连接、特征、观测和动作接口。硬件通信留在插件中，采集和部署使用LeRobot原生CLI及处理器，不另写数据格式或策略控制循环。
+
+双臂默认状态和位置动作均为16维（含两只夹爪），关节单位为rad；相机通过特征接口加入观测。`send_action()` 返回传给驱动的裁剪后位置目标，便于官方部署保留正确的目标；这不代表实测位置或电机ACK。
+
+在仓库根目录按官方流程执行，配置中的接口、相机和数据集名使用实际值：
+
+```bash
+lerobot-record --config_path=实际录制配置.yaml
+lerobot-train --dataset.repo_id=YOUR_USER/YOUR_DATASET --policy.type=act \
+    --policy.push_to_hub=false --job_name=openapplearm_act \
+    --output_dir=outputs/train/openapplearm_act
+lerobot-rollout --config_path=lerobot_openapplearm/policies/act.yaml
+```
+
+`policies/act.yaml`、`diffusion.yaml`、`smolvla.yaml`为官方部署入口的示例，使用上述官方标定路径和各自训练输出目录。部署时保留完整 `pretrained_model` 目录及其预/后处理器；关节集合、动作顺序、单位、相机名称和任务描述须与训练数据对应。示例默认不允许运动，使用前填写与训练一致的 `robot.cameras` 和实机配置。
+
+离线检查已覆盖77项回归，以及原生采集（三路RGB、2段18帧）、小型ACT单步训练、检查点/处理器保存和原生rollout。该模型仅用于验证流程，未验证任务效果或实机部署。
+
+当前重力补偿默认全量g(q)、Kp0/Kd0.2、不缓升，保留角度软限位，已取消预测速度超限退出。2026-12-05用户确认左J4的TMAX映射参数高了10倍，校正后补偿恢复正常；软件没有通过翻转方向或削弱重力矩来规避该问题。

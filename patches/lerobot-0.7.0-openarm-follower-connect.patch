@@ -1,0 +1,35 @@
+--- a/lerobot/robots/openarm_follower/openarm_follower.py
++++ b/lerobot/robots/openarm_follower/openarm_follower.py
+@@ -130,22 +130,20 @@
+     @check_if_already_connected
+     def connect(self, calibrate: bool = True) -> None:
+         """
+-        Connect to the robot and optionally calibrate.
+-
+-        We assume that at connection time, the arms are in a safe rest position,
+-        and torque can be safely disabled to run calibration if needed.
+-        """
++        Connect using an existing calibration, without changing motor zeros.
++
++        calibrate=False lets the explicit calibration CLI connect before
++        invoking calibrate(). Missing calibration otherwise raises before CAN opens.
++        """
++
++        if calibrate and not self.is_calibrated:
++            raise RuntimeError(
++                "Run lerobot-calibrate explicitly for this OpenArm follower before connecting."
++            )
+ 
+         # Connect to CAN bus
+         logger.info(f"Connecting arm on {self.config.port}...")
+         self.bus.connect()
+-
+-        # Run calibration if needed
+-        if not self.is_calibrated and calibrate:
+-            logger.info(
+-                "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
+-            )
+-            self.calibrate()
+ 
+         for cam in self.cameras.values():
+             cam.connect()

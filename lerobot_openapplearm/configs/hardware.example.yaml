@@ -1,9 +1,10 @@
-# Example only. Do not use a mock/nominal calibration for real motion.
+# Example only. Official zero records do not measure direction or joint limits.
 # Single arm shown. Verify can0=CAN1 left and can1=CAN2 right on this module.
 robot:
   type: openapplearm
-  id: follower_left
-  calibration_dir: calibration/robot
+  id: my_openarm_follower
+  calibration_format: lerobot
+  # Default: HF_LEROBOT_CALIBRATION/robots/openarm_follower/my_openarm_follower_left.json
   buses:
     left:
       backend: socketcan

@@ -1,0 +1,36 @@
+--- a/lerobot/teleoperators/openarm_leader/config_openarm_leader.py
++++ b/lerobot/teleoperators/openarm_leader/config_openarm_leader.py
+@@ -36,23 +36,18 @@
+     can_bitrate: int = 1000000  # Nominal bitrate (1 Mbps)
+     can_data_bitrate: int = 5000000  # Data bitrate for CAN FD (5 Mbps)
+ 
+-    # Motor configuration for OpenArms (7 DOF per arm)
+-    # Maps motor names to (send_can_id, recv_can_id, motor_type)
+-    # Based on: https://docs.openarm.dev/software/setup/configure-test
+-    # OpenArms uses 4 types of motors:
+-    # - DM8009 (DM-J8009P-2EC) for shoulders (high torque)
+-    # - DM4340P and DM4340 for shoulder rotation and elbow
+-    # - DM4310 (DM-J4310-2EC V1.1) for wrist and gripper
++    # Local DM-H3510 leader: seven arm joints and one gripper.
++    # Maps motor names to (send_can_id, recv_can_id, motor_type).
+     motor_config: dict[str, tuple[int, int, str]] = field(
+         default_factory=lambda: {
+-            "joint_1": (0x01, 0x11, "dm8009"),  # J1 - Shoulder pan (DM8009)
+-            "joint_2": (0x02, 0x12, "dm8009"),  # J2 - Shoulder lift (DM8009)
+-            "joint_3": (0x03, 0x13, "dm4340"),  # J3 - Shoulder rotation (DM4340)
+-            "joint_4": (0x04, 0x14, "dm4340"),  # J4 - Elbow flex (DM4340)
+-            "joint_5": (0x05, 0x15, "dm4310"),  # J5 - Wrist roll (DM4310)
+-            "joint_6": (0x06, 0x16, "dm4310"),  # J6 - Wrist pitch (DM4310)
+-            "joint_7": (0x07, 0x17, "dm4310"),  # J7 - Wrist rotation (DM4310)
+-            "gripper": (0x08, 0x18, "dm4310"),  # J8 - Gripper (DM4310)
++            "joint_1": (0x01, 0x11, "dmh3510"),  # J1 - Shoulder pan
++            "joint_2": (0x02, 0x12, "dmh3510"),  # J2 - Shoulder lift
++            "joint_3": (0x03, 0x13, "dmh3510"),  # J3 - Shoulder rotation
++            "joint_4": (0x04, 0x14, "dmh3510"),  # J4 - Elbow flex
++            "joint_5": (0x05, 0x15, "dmh3510"),  # J5 - Wrist roll
++            "joint_6": (0x06, 0x16, "dmh3510"),  # J6 - Wrist pitch
++            "joint_7": (0x07, 0x17, "dmh3510"),  # J7 - Wrist rotation
++            "gripper": (0x08, 0x18, "dmh3510"),  # J8 - Gripper
+         }
+     )
+ 

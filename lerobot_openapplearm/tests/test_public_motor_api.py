@@ -28,7 +28,7 @@ class PublicApiTests(unittest.TestCase):
 
     def robot(self, motion=True, cameras=None):
         register_mock_devices()
-        cfg=OpenAppleArmRobotConfig(id='test',calibration_dir=Path(self.tmp.name),
+        cfg=OpenAppleArmRobotConfig(id='test',calibration_format='si',calibration_dir=Path(self.tmp.name),
             buses={'left':BusConfig(backend='mock',channel='mock_left')},cameras=cameras or {})
         obj=OpenAppleArmRobot(cfg)
         self.addCleanup(obj.disconnect)
@@ -45,7 +45,9 @@ class PublicApiTests(unittest.TestCase):
         bus=self.bus();bus.connect();bus.read_states();bus.disconnect()
         self.assertEqual(bus.native.calls[0],('connect',False))
         self.assertEqual(bus.native.calls[-1],('disconnect',False))
-        self.assertTrue(all(c[0] in ('connect','read','disconnect') for c in bus.native.calls))
+        self.assertTrue(all(c[0] in ('connect','read','read_state','disconnect') for c in bus.native.calls))
+        self.assertEqual([c for c in bus.native.calls if c[0]=='read_state'],
+                         [('read_state','left_joint_1',bus.config.state_timeout_s,True)])
 
     def test_missing_reply_is_failure_and_closes_bus(self):
         bus=self.bus();bus.native.missing.add('left_joint_1')
@@ -130,7 +132,7 @@ class PublicApiTests(unittest.TestCase):
 
     def test_calibration_connection_accepts_pose_before_zero_is_established(self):
         register_mock_devices()
-        cfg=OpenAppleArmRobotConfig(id='before_zero',calibration_dir=Path(self.tmp.name),
+        cfg=OpenAppleArmRobotConfig(id='before_zero',calibration_format='si',calibration_dir=Path(self.tmp.name),
             buses={'left':BusConfig(backend='mock',channel='mock_left')})
         obj=OpenAppleArmRobot(cfg);self.addCleanup(obj.disconnect)
         obj.buses['left'].native.positions['left_joint_4']=-10.
@@ -140,7 +142,7 @@ class PublicApiTests(unittest.TestCase):
 
     def test_motion_connection_still_rejects_pose_outside_joint_limits(self):
         register_mock_devices()
-        cfg=OpenAppleArmRobotConfig(id='invalid_pose',calibration_dir=Path(self.tmp.name),
+        cfg=OpenAppleArmRobotConfig(id='invalid_pose',calibration_format='si',calibration_dir=Path(self.tmp.name),
             buses={'left':BusConfig(backend='mock',channel='mock_left')})
         obj=OpenAppleArmRobot(cfg);self.addCleanup(obj.disconnect)
         obj.buses['left'].native.positions['left_joint_4']=-10.
@@ -149,7 +151,7 @@ class PublicApiTests(unittest.TestCase):
         self.assertFalse(obj.buses['left'].native.enabled)
 
     def test_physical_calibration_reads_only_current_joint_position(self):
-        cfg=OpenAppleArmRobotConfig(id='physical_calibration',calibration_dir=Path(self.tmp.name),
+        cfg=OpenAppleArmRobotConfig(id='physical_calibration',calibration_format='si',calibration_dir=Path(self.tmp.name),
             buses={'left':BusConfig(channel='can0',allow_motion=True)})
         obj=OpenAppleArmRobot(cfg);self.addCleanup(obj.disconnect)
         obj.connect(calibrate=False)
@@ -190,6 +192,25 @@ class PublicApiTests(unittest.TestCase):
         robot.send_action(action)
         self.assertEqual(native.torques['left_joint_1'],0.)
 
+    def test_boundary_action_returns_applied_targets_and_hold_keeps_them(self):
+        robot=self.robot();action=robot.get_observation()
+        action['left_joint_4.pos']=0.
+        applied=robot.send_action(action)
+        self.assertGreater(applied['left_joint_4.pos'],0.)
+        native=robot.buses['left'].native
+        self.assertAlmostEqual(applied['left_joint_4.pos'],math.radians(native.positions['left_joint_4']))
+        self.assertEqual(robot.hold(),applied)
+        self.assertEqual(set(applied),set(robot.action_features))
+        self.assertEqual(action['left_joint_4.pos'],0.)
+
+    def test_bus_reports_boundary_clipping_in_reversed_joint_coordinates(self):
+        bus=self.bus(allow=True,direction=-1);bus.connect();self.addCleanup(bus.disconnect)
+        bus.enable()
+        requested={'left_joint_1':bus.joints['left_joint_1'].max_rad}
+        applied=bus.write_positions(requested)
+        self.assertLess(applied['left_joint_1'],requested['left_joint_1'])
+        self.assertAlmostEqual(applied['left_joint_1'],bus.read_positions()['left_joint_1'])
+
     def test_invalid_action_rejected_before_any_goal_is_written(self):
         robot=self.robot();native=robot.buses['left'].native;before=len(native.calls)
         action=robot.get_observation();action['left_joint_4.pos']=-.1
@@ -210,7 +231,7 @@ class PublicApiTests(unittest.TestCase):
         self.assertTrue(robot.calibration_fpath.is_file())
 
     def test_passive_leader_never_enables_or_writes(self):
-        cfg=OpenAppleArmTeleoperatorConfig(id='leader',calibration_dir=Path(self.tmp.name),
+        cfg=OpenAppleArmTeleoperatorConfig(id='leader',calibration_format='si',calibration_dir=Path(self.tmp.name),
             buses={'left':BusConfig(backend='mock',channel='mock_left')})
         obj=OpenAppleArmTeleoperator(cfg);obj.connect();self.addCleanup(obj.disconnect)
         self.assertEqual(len(obj.get_action()),8)

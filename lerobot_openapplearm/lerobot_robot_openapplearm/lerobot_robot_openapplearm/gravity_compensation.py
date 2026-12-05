@@ -117,17 +117,22 @@ def load_control_settings(path, specs, kp, kd):
     return controls
 
 
-def read_positions(buses, specs, timeout=.35):
-    # Each read requires a reply, unlike the upstream batch cache fallback.
-    positions = {}
-    for side, bus in buses.items():
-        for name, spec in specs.items():
-            if name.startswith(side+'_'):
-                raw_rad = math.radians(float(bus.read('Present_Position', name, timeout=timeout, fresh=True)))
-                if not math.isfinite(raw_rad):
-                    raise ValueError(f'{name}: non-finite position feedback')
-                positions[name] = spec.direction*(raw_rad-spec.offset_rad)
-    return positions
+def read_feedback(buses, timeout=.35):
+    # One request per joint returns all five fields from the same frame.
+    feedback = {}
+    for bus in buses.values():
+        for name in bus.motors:
+            state = bus.read_state(name, timeout=timeout, fresh=True)
+            if not all(math.isfinite(float(state[k])) for k in
+                       ('position', 'velocity', 'torque', 'temp_mos', 'temp_rotor')):
+                raise ValueError(f'{name}: non-finite motor feedback')
+            feedback[name] = state
+    return feedback
+
+
+def feedback_positions(feedback, specs):
+    return {n: specs[n].direction*(math.radians(s['position'])-specs[n].offset_rad)
+            for n, s in feedback.items()}
 
 
 def mit_commands(specs, gravity, targets, kp, kd, scale, controls=None):
@@ -180,13 +185,44 @@ def ramp_scale(elapsed, seconds):
     return x*x*(3.-2.*x)
 
 
-def report(positions, gravity, commands, elapsed=0., work_ms=0., *, details=None, ramp=1.):
-    return json.dumps(dict(elapsed_s=round(elapsed, 3), work_ms=round(work_ms, 2),
-        ramp=round(ramp, 4),
-        joints={n: dict(q_deg=round(math.degrees(q), 3), tau_g_nm=round(gravity[n], 4),
-                        motor_target_deg=round(commands[n][2], 3), tau_ff_motor_nm=round(commands[n][4], 4),
-                        kp=commands[n][0], kd=commands[n][1], **(details or {}).get(n, {}))
-                for n, q in positions.items()}), ensure_ascii=False)
+def report(positions, gravity, commands, elapsed=0., work_ms=0., *, details=None, ramp=1.,
+           feedback=None, sources=None, output_format='json', phase='control'):
+    joints = {}
+    for name, q in positions.items():
+        state = (feedback or {}).get(name, {})
+        fields = {dst: round(float(state[src]), 4) if src in state else None
+                  for src, dst in (('position', 'motor_position_deg'), ('velocity', 'motor_velocity_deg_s'),
+                                   ('torque', 'motor_torque_nm'), ('temp_mos', 'temp_mos_c'),
+                                   ('temp_rotor', 'temp_rotor_c'))}
+        joints[name] = dict(q_deg=round(math.degrees(q), 3), tau_g_nm=round(gravity[name], 4),
+                           motor_target_deg=round(commands[name][2], 3),
+                           tau_ff_motor_nm=round(commands[name][4], 4), kp=commands[name][0],
+                           kd=commands[name][1], feedback_source=(sources or {}).get(name, 'offline'),
+                           **fields, **(details or {}).get(name, {}))
+    data = dict(phase=phase, elapsed_s=round(elapsed, 3), work_ms=round(work_ms, 2),
+                ramp=round(ramp, 4), joints=joints)
+    if output_format == 'json':
+        return json.dumps(data, ensure_ascii=False)
+    rows = [f"{phase} | t={elapsed:.3f}s  work={work_ms:.2f}ms  ramp={ramp:.3f}",
+            f"{'joint':<14} {'q_urdf':>8} {'q_motor':>8} {'dq_motor':>9} {'tau_fb':>8} "
+            f"{'g_joint':>8} {'ff_motor':>8} {'MOS/rot':>7} {'src':>7} {'limit':>5} {'cap':>3}",
+            f"{'':14} {'deg':>8} {'deg':>8} {'deg/s':>9} {'Nm':>8} {'Nm':>8} {'Nm':>8} {'C':>7}"]
+    def number(value, width, precision=3):
+        return f'{value:>{width}.{precision}f}' if value is not None else f'{"--":>{width}}'
+    for name, row in joints.items():
+        temps = (f"{row['temp_mos_c']:.0f}/{row['temp_rotor_c']:.0f}"
+                 if row['temp_mos_c'] is not None else '--')
+        rows.append(f"{name:<14} {row['q_deg']:8.3f} {number(row['motor_position_deg'], 8)} "
+                    f"{number(row['motor_velocity_deg_s'], 9)} {number(row['motor_torque_nm'], 8)} "
+                    f"{row['tau_g_nm']:8.3f} {row['tau_ff_motor_nm']:8.3f} {temps:>7} "
+                    f"{row['feedback_source']:>7} {row.get('boundary', 'none'):>5} "
+                    f"{'yes' if row.get('torque_capped') else '-':>3}")
+    return '\n'.join(rows)
+
+
+def log_report(args, *values, level=logging.INFO, **kwargs):
+    text = report(*values, output_format=args.output_format, **kwargs)
+    LOG.log(level, '%s%s', '\n' if args.output_format == 'table' else '', text)
 
 
 def run_control(args, specs, model, bus_factory=DamiaoMotorsBus):
@@ -195,6 +231,8 @@ def run_control(args, specs, model, bus_factory=DamiaoMotorsBus):
     margin = math.radians(args.limit_margin_deg)
     buses = {}
     connected, enabled = [], []
+    positions, feedback, commands, details = {}, {}, {}, {}
+    start = time.monotonic()
     try:
         for side in sides:
             motors = {n: Motor(id=s.id, model=s.model, norm_mode=MotorNormMode.DEGREES,
@@ -206,14 +244,19 @@ def run_control(args, specs, model, bus_factory=DamiaoMotorsBus):
             buses[side] = bus
             bus.connect(handshake=False)
             connected.append(bus)
-        initial = read_positions(buses, specs, args.read_timeout)
+        feedback = read_feedback(buses, args.read_timeout)
+        initial = positions = feedback_positions(feedback, specs)
+        sources = dict.fromkeys(specs, 'read')
         gravity = model.torques(initial)
         preview = mit_commands(specs, gravity, initial, args.kp, args.kd, args.scale, controls)
         preview, details = limit_feedforward(specs, initial, preview, controls, margin)
-        LOG.info('Before enable: %s', report(initial, gravity, preview, details=details))
+        commands = preview
         if args.inspect:
-            print(report(initial, gravity, preview, details=details))
+            print(report(initial, gravity, preview, details=details, feedback=feedback,
+                         sources=sources, output_format=args.output_format, phase='inspect (not sent)'))
             return
+        log_report(args, initial, gravity, preview, details=details, feedback=feedback,
+                   sources=sources, phase='preview (not sent)')
         check_position_limits(specs, initial, math.radians(args.limit_tolerance_deg))
         neutral = mit_commands(specs, dict.fromkeys(specs, 0.), initial, 0., 0., 0.)
         for side, bus in buses.items():
@@ -229,7 +272,9 @@ def run_control(args, specs, model, bus_factory=DamiaoMotorsBus):
         next_log, cycles = 0., 0
         while args.duration == 0 or time.monotonic()-start < args.duration:
             tick = time.monotonic()
-            positions = read_positions(buses, specs, args.read_timeout)
+            feedback = read_feedback(buses, args.read_timeout)
+            positions = feedback_positions(feedback, specs)
+            sources = dict.fromkeys(specs, 'read')
             now = time.monotonic()
             check_position_limits(specs, positions, math.radians(args.limit_tolerance_deg))
             gravity = model.torques(positions)
@@ -238,11 +283,13 @@ def run_control(args, specs, model, bus_factory=DamiaoMotorsBus):
             commands = mit_commands(specs, gravity, targets, args.kp, args.kd, args.scale*alpha, controls)
             commands, details = limit_feedforward(specs, positions, commands, controls, margin)
             for side, bus in buses.items():
-                bus.sync_write_mit({n: commands[n] for n in bus.motors})
+                replies = bus.sync_write_mit({n: commands[n] for n in bus.motors}, return_feedback=True)
+                feedback.update(replies)
+                sources.update(dict.fromkeys(replies, 'mit'))
             elapsed = time.monotonic()-start
             if elapsed >= next_log:
-                LOG.info(report(positions, gravity, commands, elapsed, (time.monotonic()-tick)*1000,
-                                details=details, ramp=alpha))
+                log_report(args, positions, gravity, commands, elapsed, (time.monotonic()-tick)*1000,
+                           details=details, ramp=alpha, feedback=feedback, sources=sources)
                 next_log = elapsed + args.log_period
             cycles += 1
             next_tick += 1./args.rate
@@ -252,6 +299,18 @@ def run_control(args, specs, model, bus_factory=DamiaoMotorsBus):
             else:
                 next_tick = time.monotonic()  # no catch-up bursts after an overrun
         LOG.info('Finished %d cycles in %.3f s', cycles, time.monotonic()-start)
+    except Exception:
+        if positions and commands:
+            # Keep the last complete snapshot even when a limit trips between
+            # periodic prints. FF columns are the previous plan, not an ACK.
+            error_details = {n: dict(details.get(n, {}), boundary=(
+                'above' if q > specs[n].max_rad else 'below' if q < specs[n].min_rad
+                else details.get(n, {}).get('boundary', 'none'))) for n, q in positions.items()}
+            log_report(args, positions, model.torques(positions), commands, time.monotonic()-start,
+                       feedback=feedback, sources=sources, details=error_details,
+                       phase='error: last complete feedback / last plan',
+                       level=logging.ERROR)
+        raise
     finally:
         failures = []
         for bus in reversed(connected):
@@ -292,7 +351,8 @@ def parser():
     p.add_argument('--ramp-seconds', type=float, default=0., help='Optional feedforward startup ramp; default 0 applies full gravity immediately')
     p.add_argument('--limit-margin-deg', type=float, default=5., help='Fade outward feedforward inside this boundary zone')
     p.add_argument('--limit-tolerance-deg', type=float, default=.5, help='Beyond limit + tolerance: disable and exit')
-    p.add_argument('--read-timeout', type=float, default=.35, help='One fresh position request timeout, seconds')
+    p.add_argument('--read-timeout', type=float, default=.35, help='One fresh full-state request timeout, seconds')
+    p.add_argument('--output-format', choices=('table', 'json'), default='table', help='Readable table or structured JSON logs')
     p.add_argument('--debug', action='store_true', help='Also enable LeRobot/python-can debug logs')
     p.add_argument('--offline', action='store_true', help='Compute one pose; do not construct/open a CAN bus')
     p.add_argument('--inspect', action='store_true', help='Read actual pose and print torques/limits; never enable or write MIT')
@@ -325,9 +385,17 @@ def main(argv=None):
         names.update(json.loads(args.joint_map.read_text()))
         names = {n: names[n] for n in specs}
     model = GravityModel(args.urdf, names, args.gravity, args.gripper_rad)
-    LOG.info('Joint settings: %s', json.dumps({n: dict(**controls[n], direction=s.direction,
-        offset_deg=math.degrees(s.offset_rad), min_deg=math.degrees(s.min_rad), max_deg=math.degrees(s.max_rad))
-        for n, s in specs.items()}))
+    LOG.info('Joint settings:\n%s\n%s',
+             f"{'joint':<14} {'model':<8} {'dir':>3} {'offset':>8} {'min':>8} {'max':>8} {'Kp':>6} {'Kd':>6} {'scale':>6} {'FF cap':>7}",
+             '\n'.join(f"{n:<14} {s.model:<8} {s.direction:>3g} {math.degrees(s.offset_rad):8.2f} "
+                       f"{math.degrees(s.min_rad):8.2f} {math.degrees(s.max_rad):8.2f} "
+                       f"{controls[n]['kp']:6g} {controls[n]['kd']:6g} {controls[n]['torque_scale']:6g} "
+                       f"{controls[n]['max_torque_nm']:7g}" for n, s in specs.items()))
+    LOG.info('q_urdf: measured feedback mapped to URDF coordinates, not a model-predicted target; '
+             'g_joint: model gravity torque. q_motor/dq_motor/tau_fb/ff_motor: motor coordinates. '
+             'q_urdf is the pre-command refresh pose; other feedback fields come from src. '
+             'src=mit: MIT reply; src=read: current refresh reply (no MIT reply in this cycle). '
+             'tau_fb is decoded motor telemetry, not an independent load measurement.')
     LOG.info('URDF=%s; gravity=%s; Kp=%g Kd=%g scale=%g; fixed gripper=%g rad',
              args.urdf, args.gravity, args.kp, args.kd, args.scale, args.gripper_rad)
     if not args.calibration:
@@ -337,9 +405,9 @@ def main(argv=None):
         gravity = model.torques(positions)
         commands = mit_commands(specs, gravity, positions, args.kp, args.kd, args.scale, controls)
         commands, details = limit_feedforward(specs, positions, commands, controls, math.radians(args.limit_margin_deg))
-        print(report(positions, gravity, commands, details=details))
+        print(report(positions, gravity, commands, details=details, output_format=args.output_format, phase='offline'))
         return
-    if not hasattr(DamiaoMotorsBus, 'sync_write_mit'):
+    if not hasattr(DamiaoMotorsBus, 'read_state'):
         raise RuntimeError('Apply the LeRobot MIT extension: python scripts/apply_lerobot_mit_patch.py')
     LOG.info('%s on %s', 'Read-only inspection' if args.inspect else 'Starting physical MIT gravity compensation; Ctrl+C disables selected joints', args.side)
     try:

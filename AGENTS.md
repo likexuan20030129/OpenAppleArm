@@ -4,27 +4,33 @@
 
 - 环境：Python 3.12、LeRobot 0.7.0、python-can 4.6.1、Pinocchio 4.0.0。安装入口为 `setup_environment.sh` 和 `requirements.txt`。
 - 实机通过 LeRobot `DamiaoMotorsBus` 公开 API 使用 SocketCAN。Dual 固件1004由用户确认，can0接左臂、can1接右臂，CAN-FD 1M/5M；更换设备后核对映射。
-- `patches/lerobot-0.7.0-damiao-mit.patch` 增量扩展位置写入、MIT五字段接口及读取选项，安装时自动应用并备份原源码。应用层不调用私有方法、不替换CAN句柄、不自行编解码，不使用厂商SDK控制。
+- `patches/lerobot-0.7.0-damiao-mit.patch`及后续`lerobot-0.7.0-damiao-feedback.patch`增量扩展位置写入、MIT五字段接口及完整反馈，安装时自动应用并分别备份原源码。应用层不调用私有方法、不替换CAN句柄、不自行编解码，不使用厂商SDK控制。
 - 默认从臂ID1/2为dm8009、3/4为dm4340、5–8为dm4310，主臂为dmh3510；反馈ID为0x10+ID。型号、方向和偏置以实际硬件配置为准。
+- 本机原生 `openarm_leader` 默认ID1–8全部改为dmh3510，`bi_openarm_leader`共享此默认配置；安装脚本应用本机补丁并备份原源码。
 - 插件对外使用rad、rad/s、N·m；原生电机API使用度、度/秒、N·m。相机、标定、遥操和录制使用LeRobot插件接口。
+- 主程序保持官方自定义硬件架构：安装式Robot/Teleoperator插件及官方工厂发现；采集、训练、部署使用lerobot-record/train/rollout和原生数据集/处理器。`send_action()` 返回裁剪后实际提交给驱动的位置目标，保持16维双臂位置动作（含夹爪）；不将其称为实测位置或ACK。
+- 主程序默认 `calibration_format=lerobot`，从臂ID为my_openarm_follower、主臂ID为my_openarm_leader，读取官方robots/openarm_follower及teleoperators/openarm_leader目录中的 `<id>_left/right.json`。只采用零点记录、核对电机ID，保留配置中的SI方向/偏置/限位；旧SI模式须显式选择，模拟配置也显式使用SI。
 
 ## 控制约定
 
 - 只读使用 `connect(handshake=False)` 和 `disconnect(disable_torque=False)`，不发送使能、MIT目标、失能或设零命令。原生默认握手及官方CAN测试会使能电机。
+- 原生OpenArm主/从臂的普通 `connect()` 不自动标定或设零；各单臂缺少标定时默认在自身总线连接前报错，提示显式运行 `lerobot-calibrate`。`connect(calibrate=False)` 允许标定CLI先连接，设零仍由显式 `calibrate()` 执行；双臂逐臂应用该逻辑。
 - 重力补偿默认控制所选侧ID1–7：Kp=0、Kd=0.2、全量g(q)、请求100Hz、不缓升，左右臂没有单独缩放。`gravity_settings.json` 默认为空。
 - 保留角度软限位：边界内5°削弱向外前馈，越界超过0.5°退出并尝试失能；J4默认约0–140°。这不是机械止挡，前馈上限不等于总力矩上限。
 - 预测速度超限退出及 `--max-speed` 已取消，不要恢复。非零缓升或单关节参数覆盖只在用户显式选择时使用。
 - `--inspect` 只读实际姿态和计划力矩，`--offline` 不连接CAN。重力程序不读取或控制ID8，模型夹爪角默认为0。
-- `read(timeout=.35, fresh=True)` 每次发送一个请求；fresh仅排除主机已排队/早于请求的帧。批量读取可能沿用缓存；公开API不提供硬件使能位、寄存器读回或电机采样时间，不能将发送返回/遥测读回当成指令ACK或硬件失能确认。
+- 重力程序用`read_state(timeout=.35, fresh=True)`每关节一次请求读取同一帧的角度、速度、力矩及两路温度；`write_mit`/`sync_write_mit`可选`return_feedback=True`返回本次收到的有效帧，缺失项不填缓存，默认返回值仍为None。MIT反馈不另发刷新请求；程序仍用主动读取的姿态计算重力，表格优先显示MIT回包，缺失则标`read`并显示本轮读取。异常打印最后完整快照。`--output-format json`保留结构化输出。
+- fresh及MIT回包过滤仅排除主机已排队/早于请求或发送的帧。原生批量读取仍可能沿用缓存；公开API不提供硬件使能位、寄存器读回或电机采样时间，不能将发送返回/遥测读回当成指令ACK或硬件失能确认。反馈力矩按名义型号量程解码。
 - 异常退出尝试失能本程序发起使能的关节；清理失败明确报错。不自动重新使能、加力、写电机参数、设零、刷固件或修改内核驱动。模拟设备须显式注册，实机错误不回退模拟。
 - 用户有外部硬件保护，调试代码保持简洁，不增加复杂保护状态机。实机使能、运动和设零须有对应用户指令。
 
 ## 当前调试状态
 
-- 用户报告两臂通信和官方标定已完成，右臂重力补偿正常；左J4仍有自行正向弯曲问题，根因尚未确认。全量补偿及取消速度退出后的版本尚未完成实机验收。
-- 左J4按URDF正向手动弯曲时，只读反馈为+24.2066°，当前保持direction=+1，不凭症状翻转方向。模型力矩不是实测负载力矩，其他关节坐标和模型匹配仍需核对。
-- 官方OpenArm标定设置硬件零点，但方向/范围字段使用固定默认值，不代表测得方向或实际限位；其JSON与本插件SI标定格式不同。此前自定义逐关节标定已中止，没有待输入进程或完整SI标定文件。
-- 验证以离线回归、虚拟CAN、模拟标定/遥操/三路RGB录制回读和只读检查为依据，不据此声称实机运动问题已解决。命令见README。
+- 2026-12-05用户确认左J4自行正向弯曲的根因：TMAX映射参数高了10倍，校正后重力补偿恢复正常。此为用户实机反馈，本轮未重新操作实机；保持direction=+1、全量g(q)及原有URDF。
+- PMAX/VMAX/TMAX是MIT命令及反馈的映射幅值，须逐台核对软件与电机端。TMAX不匹配会按比例改变电机还原的前馈；它不同于应用层前馈限幅。此前从稀疏反馈推测VMAX约100没有寄存器确认，不作为修改参数的依据。
+- 官方OpenArm标定设置硬件零点，方向/范围字段是默认值，不代表实测方向或实际限位；普通连接不设零。保留显式SI标定模式，禁止把官方默认范围套成SI机械限位。
+- Linux gsusb转换器为1d50:606f、manufacturer=DM-Tech；71-openapplearm-dm-gsusb.rules已修复USB权限。DMTool 2.2.2.2的SDK枚举遗漏该设备，官方2.1.9.4已由用户确认可发现；入口`/home/likexuan/.local/bin/dmtool-gsusb`，独立配置、保留原版。只验证了发现设备，未替用户刷固件或解绑驱动。
+- 离线回归、原生CLI模拟采集/三路RGB回读、ACT单步训练与原生rollout已验证；测试模型仅验证流程，不代表策略效果或实机部署验收。历史现场日志保存在被Git忽略的`lerobot_openapplearm/calibration/logs/`。
 
 ## 本机资料
 

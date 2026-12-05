@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 
 from lerobot.cameras import CameraConfig
 from lerobot.robots.config import RobotConfig
+from lerobot.utils.constants import HF_LEROBOT_CALIBRATION
 
 DEFAULT_URDF = Path(__file__).with_name('openapplearm_v2.urdf')
 DEFAULT_JOINT_NAMES = {
@@ -47,6 +48,16 @@ def default_buses() -> dict[str, BusConfig]:
     return {side: BusConfig(channel=f"can{i}") for i, side in enumerate(("left", "right"))}
 
 
+def configure_calibration(config, native_directory):
+    if config.calibration_format not in ("lerobot", "si"):
+        raise ValueError("calibration_format must be lerobot or si")
+    if config.calibration_format == "lerobot":
+        if not config.id:
+            raise ValueError("Official OpenArm calibration requires a device id")
+        if config.calibration_dir is None:
+            config.calibration_dir = HF_LEROBOT_CALIBRATION / native_directory
+
+
 def validate_layout(buses: dict[str, BusConfig], joints: dict[str, JointSpec]) -> None:
     if not buses or not set(buses).issubset({"left", "right"}):
         raise ValueError("buses must select left, right, or both sides")
@@ -62,6 +73,8 @@ def validate_layout(buses: dict[str, BusConfig], joints: dict[str, JointSpec]) -
 @RobotConfig.register_subclass("openapplearm")
 @dataclass(kw_only=True)
 class OpenAppleArmRobotConfig(RobotConfig):
+    id: str | None = "my_openarm_follower"
+    calibration_format: str = "lerobot"
     buses: dict[str, BusConfig] = field(default_factory=default_buses)
     joints: dict[str, JointSpec] = field(default_factory=default_joints)
     cameras: dict[str, CameraConfig] = field(default_factory=dict)
@@ -76,6 +89,7 @@ class OpenAppleArmRobotConfig(RobotConfig):
 
     def __post_init__(self):
         super().__post_init__()
+        configure_calibration(self, "robots/openarm_follower")
         # Selecting one bus also selects its eight joints.
         self.joints = {n: s for n, s in self.joints.items() if n.split("_")[0] in self.buses}
         validate_layout(self.buses, self.joints)

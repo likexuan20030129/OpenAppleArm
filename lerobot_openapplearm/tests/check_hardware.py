@@ -40,6 +40,7 @@ def _new_run_root(base):
 def _mock_robot_config(calibration_dir):
     return {
         "type": "openapplearm", "id": "mock_smoke_follower",
+        "calibration_format": "si",
         "calibration_dir": str(calibration_dir / "follower"),
         "buses": {side: {"backend": "mock", "channel": f"can{i}"}
                   for i, side in enumerate(("left", "right"))},
@@ -52,6 +53,7 @@ def _mock_robot_config(calibration_dir):
 def _mock_teleop_config(calibration_dir):
     return {
         "type": "openapplearm_leader", "id": "mock_smoke_leader",
+        "calibration_format": "si",
         "calibration_dir": str(calibration_dir / "leader"),
         "buses": {side: {"backend": "mock", "channel": f"can{i}"}
                   for i, side in enumerate(("left", "right"))},

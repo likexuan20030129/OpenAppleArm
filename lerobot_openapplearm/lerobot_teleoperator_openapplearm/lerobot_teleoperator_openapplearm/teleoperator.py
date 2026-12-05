@@ -18,6 +18,8 @@ class OpenAppleArmTeleoperator(CalibrationMixin, Teleoperator):
         self._joint_specs = copy.deepcopy(config.joints)
         self._calibration_rows = {}
         super().__init__(config)
+        if config.calibration_format == "lerobot" and not self.calibration_fpath.is_file():
+            self._load_lerobot_calibration()
         self.buses = {side: MotorBus(cfg, {n: s for n, s in self._joint_specs.items()
                                          if n.startswith(side + "_")}, role="leader")
                       for side, cfg in config.buses.items()}
@@ -51,7 +53,7 @@ class OpenAppleArmTeleoperator(CalibrationMixin, Teleoperator):
                 bus.connect()
             self._connected = True
             if calibrate and not self.is_calibrated:
-                raise RuntimeError("Run lerobot-calibrate explicitly for the leader")
+                raise RuntimeError(self._missing_calibration_message())
             self.configure()
         except BaseException:
             self.disconnect()

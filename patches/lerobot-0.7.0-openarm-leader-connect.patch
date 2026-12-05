@@ -1,0 +1,37 @@
+--- a/lerobot/teleoperators/openarm_leader/openarm_leader.py
++++ b/lerobot/teleoperators/openarm_leader/openarm_leader.py
+@@ -90,25 +90,21 @@
+         """
+         Connect to the teleoperator.
+ 
+-        For manual control, we disable torque after connecting so the
+-        arm can be moved by hand.
+-        """
++        Require an existing calibration unless calibrate=False is used by
++        the explicit calibration CLI. Connecting never changes the motor zero.
++        For manual control, disable torque so the arm can be moved by hand.
++        """
++
++        if calibrate and not self.is_calibrated:
++            raise RuntimeError(
++                "Run lerobot-calibrate explicitly for this OpenArm leader before connecting."
++            )
+ 
+         # Connect to CAN bus
+         logger.info(f"Connecting arm on {self.config.port}...")
+         self.bus.connect()
+ 
+-        # Run calibration if needed
+-        if not self.is_calibrated and calibrate:
+-            logger.info(
+-                "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
+-            )
+-            self.calibrate()
+-
+         self.configure()
+-
+-        if self.is_calibrated:
+-            self.bus.set_zero_position()
+ 
+         logger.info(f"{self} connected.")
+ 

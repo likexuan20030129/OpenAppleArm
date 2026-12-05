@@ -1,0 +1,189 @@
+--- a/lerobot/motors/damiao/damiao.py
++++ b/lerobot/motors/damiao/damiao.py
+@@ -401,7 +401,8 @@
+         return None
+ 
+     def _recv_all_responses(
+-        self, expected_recv_ids: list[int], timeout: float = 0.002
++        self, expected_recv_ids: list[int], timeout: float = 0.002,
++        *, not_before: float | None = None,
+     ) -> dict[int, can.Message]:
+         """
+         Efficiently receive responses from multiple motors at once.
+@@ -425,7 +426,7 @@
+             while len(responses) < len(expected_recv_ids) and (time.time() - start_time) < timeout:
+                 # 100us poll timeout
+                 msg = self.canbus.recv(timeout=PRECISE_TIMEOUT_SEC)
+-                if msg and msg.arbitration_id in expected_set:
++                if msg and (not_before is None or msg.timestamp >= not_before) and msg.arbitration_id in expected_set:
+                     responses[msg.arbitration_id] = msg
+                     if len(responses) == len(expected_recv_ids):
+                         break
+@@ -478,7 +479,8 @@
+         position_degrees: float,
+         velocity_deg_per_sec: float,
+         torque: float,
+-    ) -> None:
++        *, collect_feedback: bool = False,
++    ) -> MotorState | None:
+         """Send MIT control command to a motor."""
+         motor_id = self._get_motor_id(motor)
+         motor_name = self._get_motor_name(motor)
+@@ -489,18 +491,23 @@
+ 
+         data = self._encode_mit_packet(motor_type, kp, kd, position_degrees, velocity_deg_per_sec, torque)
+         msg = can.Message(arbitration_id=motor_id, data=data, is_extended_id=False, is_fd=self.use_can_fd)
++        if collect_feedback:
++            while self.canbus.recv(timeout=0.0) is not None:
++                pass
++        not_before = time.time() if collect_feedback else None
+         self.canbus.send(msg)
+ 
+         recv_id = self._get_motor_recv_id(motor)
+-        if msg := self._recv_motor_response(expected_recv_id=recv_id):
+-            self._process_response(motor_name, msg)
++        if msg := self._recv_motor_response(expected_recv_id=recv_id, not_before=not_before):
++            return self._process_response(motor_name, msg)
+         else:
+             logger.debug(f"No response from {motor_name} after MIT control command")
+ 
+     def _mit_control_batch(
+         self,
+         commands: dict[NameOrID, tuple[float, float, float, float, float]],
+-    ) -> None:
++        *, collect_feedback: bool = False,
++    ) -> dict[str, MotorState]:
+         """
+         Send MIT control commands to multiple motors in batch.
+         Sends all commands first, then collects responses.
+@@ -510,13 +517,17 @@
+                      Example: {'joint_1': (10.0, 0.5, 45.0, 0.0, 0.0), ...}
+         """
+         if not commands:
+-            return
++            return {}
+ 
+         recv_id_to_motor: dict[int, str] = {}
+ 
+         if self.canbus is None:
+             raise RuntimeError("CAN bus is not initialized.")
+ 
++        if collect_feedback:
++            while self.canbus.recv(timeout=0.0) is not None:
++                pass
++        not_before = time.time() if collect_feedback else None
+         # Step 1: Send all MIT control commands
+         for motor, (kp, kd, position_degrees, velocity_deg_per_sec, torque) in commands.items():
+             motor_id = self._get_motor_id(motor)
+@@ -530,10 +541,15 @@
+             recv_id_to_motor[self._get_motor_recv_id(motor)] = motor_name
+ 
+         # Step 2: Collect responses and update state cache
+-        responses = self._recv_all_responses(list(recv_id_to_motor.keys()), timeout=SHORT_TIMEOUT_SEC)
++        responses = self._recv_all_responses(
++            list(recv_id_to_motor.keys()), timeout=SHORT_TIMEOUT_SEC, not_before=not_before
++        )
++        feedback = {}
+         for recv_id, motor_name in recv_id_to_motor.items():
+             if msg := responses.get(recv_id):
+-                self._process_response(motor_name, msg)
++                if (state := self._process_response(motor_name, msg)) is not None:
++                    feedback[motor_name] = state
++        return feedback
+ 
+     def _float_to_uint(self, x: float, x_min: float, x_max: float, bits: int) -> int:
+         """Convert float to unsigned integer for CAN transmission."""
+@@ -575,7 +591,7 @@
+ 
+         return np.degrees(position_rad), np.degrees(velocity_rad_per_sec), torque, t_mos, t_rotor
+ 
+-    def _process_response(self, motor: str, msg: can.Message) -> None:
++    def _process_response(self, motor: str, msg: can.Message) -> MotorState | None:
+         """Decode a message and update the motor state cache."""
+         try:
+             motor_type = self._motor_types[motor]
+@@ -588,8 +604,30 @@
+                 "temp_mos": float(t_mos),
+                 "temp_rotor": float(t_rotor),
+             }
++            return self._last_known_states[motor].copy()
+         except Exception as e:
+             logger.warning(f"Failed to decode response from {motor}: {e}")
++
++    @check_if_not_connected
++    def read_state(
++        self, motor: NameOrID, *, timeout: float = SHORT_TIMEOUT_SEC, fresh: bool = False
++    ) -> MotorState:
++        """One refresh request, one complete feedback frame; no cached fallback.
++
++        Returns position (deg), velocity (deg/s), torque (N.m), temp_mos and
++        temp_rotor (C). fresh has the same host-side semantics as read().
++        This is telemetry, not an acknowledgement of a control command.
++        """
++        if not np.isfinite(timeout) or timeout <= 0:
++            raise ValueError("Read timeout must be finite and positive")
++        name = self._get_motor_name(motor)
++        msg = self._refresh_motor(motor, timeout=timeout, fresh=fresh)
++        if msg is None:
++            raise ConnectionError(f"No state response from motor '{name}'")
++        state = self._process_response(name, msg)
++        if state is None:
++            raise ValueError(f"Invalid state response from motor '{name}'")
++        return state
+ 
+     @check_if_not_connected
+     def read(
+@@ -800,30 +838,37 @@
+         position_degrees: float,
+         velocity_deg_per_sec: float = 0.0,
+         torque: float = 0.0,
+-    ) -> None:
++        *, return_feedback: bool = False,
++    ) -> MotorState | None:
+         """Send one complete MIT command using LeRobot's existing codec.
+ 
+         Position: degrees; velocity: deg/s; torque: feedforward N.m;
+         kp: N.m/rad; kd: N.m.s/rad. Gains apply to this command only and
+         do not change the gains stored by write('Kp'/'Kd', ...).
+-        Native model-range clamping and feedback handling are unchanged.
++        return_feedback=True returns a newly received full state, or None
++        when no valid reply arrives. No refresh request or cached fallback.
++        Only host-queued/older frames are excluded; this is not a command ACK.
+         """
+         command = tuple(float(v) for v in (kp, kd, position_degrees, velocity_deg_per_sec, torque))
+         if not all(np.isfinite(v) for v in command):
+             raise ValueError("MIT command values must be finite")
+-        self._mit_control(motor, *command)
++        state = self._mit_control(motor, *command, collect_feedback=return_feedback)
++        return state if return_feedback else None
+ 
+     @check_if_not_connected
+     def sync_write_mit(
+         self,
+         commands: dict[NameOrID, tuple[float, float, float, float, float]],
+-    ) -> None:
++        *, return_feedback: bool = False,
++    ) -> dict[str, MotorState] | None:
+         """Send {motor: (kp, kd, position_deg, velocity_deg_s, torque_Nm)}.
+ 
+         Uses the existing MIT batch implementation, with per-command gains.
+         It does not enable motors, set zero, or write firmware parameters.
+-        A return is not an acknowledgement from every motor; native batch
+-        feedback handling may leave cached states unchanged on packet loss.
++        return_feedback=True returns only valid frames received in this call,
++        keyed by motor name. Missing replies are omitted, never filled from
++        cache. No extra refresh request; telemetry is not a command ACK.
++        Host-queued/older frames are discarded, without a motor-side timestamp.
+         """
+         normalized = {}
+         for motor, values in commands.items():
+@@ -834,7 +879,8 @@
+             if name in normalized:
+                 raise ValueError(f"Duplicate MIT motor: {name}")
+             normalized[name] = command
+-        self._mit_control_batch(normalized)
++        states = self._mit_control_batch(normalized, collect_feedback=return_feedback)
++        return states if return_feedback else None
+ 
+     def read_calibration(self) -> dict[str, MotorCalibration]:
+         """Read calibration data from motors."""

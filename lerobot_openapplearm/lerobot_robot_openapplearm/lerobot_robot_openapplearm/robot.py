@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import math
 from pathlib import Path
 import time
@@ -14,17 +15,22 @@ from lerobot.robots.robot import Robot
 from .config_robot import JOINT_NAMES, OpenAppleArmRobotConfig, validate_layout
 from .motor_bus import MotorBus
 
+logger = logging.getLogger(__name__)
+
 
 class CalibrationMixin:
-    """Short SI calibration adapter shared by Robot and Teleoperator.
+    """Official OpenArm zero records or the existing measured SI calibration.
 
-    LeRobot's default MotorCalibration has integer servo fields. This schema
-    deliberately overrides loading/saving for floating-point radians and signs.
+    Native files only confirm a saved zero record; configured directions,
+    offsets and SI limits stay in effect. The optional SI schema records them.
     No zero or parameter write takes place during ordinary connect().
     """
     _calibration_rows: dict
 
     def _load_calibration(self, fpath=None):
+        if self.config.calibration_format == "lerobot":
+            self._load_lerobot_calibration()
+            return
         path = Path(fpath or self.calibration_fpath)
         if path.with_suffix(".pending").exists():
             self._calibration_rows = {}
@@ -45,7 +51,42 @@ class CalibrationMixin:
         self._calibration_rows = rows
         self.calibration = rows
 
+    @property
+    def calibration_paths(self):
+        if self.config.calibration_format == "lerobot":
+            return {side: self.calibration_dir / f"{self.id}_{side}.json" for side in self.config.buses}
+        return {"si": self.calibration_fpath}
+
+    def _load_lerobot_calibration(self):
+        rows = {}
+        for side, path in self.calibration_paths.items():
+            if not path.is_file():
+                logger.info("Missing official %s calibration: %s", side, path)
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+            selected = {n.removeprefix(side + "_"): n for n in self._joint_specs if n.startswith(side + "_")}
+            if set(data) != set(selected):
+                raise ValueError(f"Official OpenArm calibration must cover the eight motors: {path}")
+            for motor, name in selected.items():
+                row = data[motor]
+                if row.get("id") != self._joint_specs[name].id:
+                    raise ValueError(f"Official calibration motor ID mismatch: {name} in {path}")
+                if row.get("drive_mode") != 0 or row.get("homing_offset") != 0:
+                    raise ValueError(f"Unsupported nondefault native direction/offset: {name} in {path}")
+                rows[name] = row
+            logger.info("Loaded official zero record: %s; using configured SI directions, offsets and limits", path)
+        self._calibration_rows = rows
+        self.calibration = rows
+
+    def _missing_calibration_message(self):
+        if self.config.calibration_format == "lerobot":
+            paths = ", ".join(str(path) for path in self.calibration_paths.values())
+            return f"Missing official OpenArm calibration; run native lerobot-calibrate. Expected files: {paths}"
+        return "Run lerobot-calibrate explicitly before physical control"
+
     def _save_calibration(self, fpath=None):
+        if self.config.calibration_format == "lerobot":
+            raise RuntimeError("Official OpenArm files are read-only here; use native lerobot-calibrate")
         path = Path(fpath or self.calibration_fpath)
         path.parent.mkdir(parents=True, exist_ok=True)
         rows = {name: {
@@ -63,12 +104,17 @@ class CalibrationMixin:
 
     @property
     def is_calibrated(self):
+        if self.config.calibration_format == "lerobot":
+            return set(self._calibration_rows) == set(self._joint_specs)
         return all(c.backend == "mock" for c in self.config.buses.values()) or (
             set(self._calibration_rows) == set(self._joint_specs)
             and not self.calibration_fpath.with_suffix(".pending").exists()
         )
 
     def calibrate(self):
+        if self.config.calibration_format == "lerobot":
+            raise RuntimeError("Use lerobot-calibrate with openarm_follower/openarm_leader or their bi_ types; "
+                               "set calibration_format=si for this plugin's measured SI calibration")
         if not self.is_connected:
             raise RuntimeError("Connect with calibrate=False before calibrating")
         for bus in self.buses.values():
@@ -126,6 +172,8 @@ class OpenAppleArmRobot(CalibrationMixin, Robot):
         self._joint_specs = copy.deepcopy(config.joints)
         self._calibration_rows = {}
         super().__init__(config)
+        if config.calibration_format == "lerobot" and not self.calibration_fpath.is_file():
+            self._load_lerobot_calibration()
         self.buses = {side: MotorBus(cfg, {n:s for n,s in self._joint_specs.items() if n.startswith(side+'_')})
                       for side,cfg in config.buses.items()}
         self.cameras = make_cameras_from_configs(config.cameras)
@@ -166,7 +214,7 @@ class OpenAppleArmRobot(CalibrationMixin, Robot):
             for bus in self.buses.values():self._target.update(bus.connect())
             self._connected=True
             if calibrate and not self.is_calibrated:
-                raise RuntimeError('Run lerobot-calibrate explicitly before physical control')
+                raise RuntimeError(self._missing_calibration_message())
             for n,q in self._target.items():
                 spec=self._joint_specs[n]
                 tolerance=self.buses[n.split('_')[0]].position_lsb(n)
@@ -237,17 +285,18 @@ class OpenAppleArmRobot(CalibrationMixin, Robot):
             if abs(q-self._target[n])>self.config.max_target_step_rad:
                 raise ValueError(f'{n}: target jump exceeds max_target_step_rad')
         try:
+            applied={}
             for bus in self.buses.values():
                 kwargs={}
                 if velocities or torques:
                     kwargs=dict(velocities={n:v for n,v in velocities.items() if n in bus.joints},
                                 torques={n:v for n,v in torques.items() if n in bus.joints})
-                bus.write_positions({n:target[n] for n in bus.joints},**kwargs)
+                applied.update(bus.write_positions({n:target[n] for n in bus.joints},**kwargs))
         except BaseException as exc:
             self._stop(exc)
             raise
-        self._target=target
-        return dict(action)
+        self._target=applied
+        return {f'{n}.pos':applied[n] for n in self.joint_names}
 
     def hold(self):
         return self.send_action({f'{n}.pos':q for n,q in self._target.items()})

@@ -1,13 +1,14 @@
-# Physical SocketCAN example; fill matching hardware calibration and verify ports.
+# Run from the repository root; add robot.cameras matching the training dataset.
+# Physical SocketCAN example; verify calibration/ports before allowing motion.
 robot:
   type: openapplearm
-  id: follower_both
-  calibration_dir: calibration/robot
+  id: my_openarm_follower
+  calibration_format: lerobot
   buses:
     left: {backend: socketcan, channel: can0, allow_motion: false}
     right: {backend: socketcan, channel: can1, allow_motion: false}
 policy:
-  path: policies/checkpoints/diffusion/pretrained_model
+  path: outputs/train/openapplearm_diffusion/checkpoints/last/pretrained_model
 strategy: {type: base}
 device: cpu
 fps: 30

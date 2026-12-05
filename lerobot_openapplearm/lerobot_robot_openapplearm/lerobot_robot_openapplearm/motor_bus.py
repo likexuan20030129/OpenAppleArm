@@ -70,10 +70,6 @@ class JointState:
     temperature: float = 25.
 
 
-def joint_to_motor(spec,q,dq,tau):
-    return spec.offset_rad+spec.direction*q,spec.direction*dq,spec.direction*tau
-
-
 def motor_to_joint(spec,q,dq,tau):
     return spec.direction*(q-spec.offset_rad),spec.direction*dq,spec.direction*tau
 
@@ -138,11 +134,9 @@ class MotorBus:
         result={}
         for n in self._names(names):
             started=time.monotonic()
-            q=float(self.native.read('Present_Position',n,timeout=self.config.state_timeout_s))
-            dq=float(self.native.read('Present_Velocity',n,timeout=self.config.state_timeout_s))
-            tau=float(self.native.read('Present_Torque',n,timeout=self.config.state_timeout_s))
-            temp=max(float(self.native.read('Temperature_MOS',n,timeout=self.config.state_timeout_s)),
-                     float(self.native.read('Temperature_Rotor',n,timeout=self.config.state_timeout_s)))
+            state=self.native.read_state(n,timeout=self.config.state_timeout_s,fresh=True)
+            q,dq,tau=(float(state[k]) for k in ('position','velocity','torque'))
+            temp=max(float(state['temp_mos']),float(state['temp_rotor']))
             if not all(math.isfinite(v) for v in (q,dq,tau,temp)) or temp>=70:
                 raise RuntimeError(f'{n}: invalid feedback or temperature >=70 C')
             now=time.monotonic()
@@ -188,7 +182,13 @@ class MotorBus:
                 torques={n:self.joints[n].direction*float(v) for n,v in torques.items()})
         else:
             self.native.sync_write('Goal_Position',goals)
-        return dict(positions)
+        applied=dict(positions)
+        for n,goal in goals.items():
+            spec=self.joints[n]
+            q=spec.direction*(math.radians(goal)-spec.offset_rad)
+            if not math.isclose(q,float(positions[n]),rel_tol=0.,abs_tol=1e-12):
+                applied[n]=q
+        return applied
 
     def write_mit(self,commands):
         """Send {joint: (kp, kd, position_rad, velocity_rad_s, torque_Nm)}."""
