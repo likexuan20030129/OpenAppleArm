@@ -28,7 +28,7 @@ python scripts/apply_lerobot_mit_patch.py
 
 ## 无主臂信号的录制
 
-`lerobot-0.7.0-record-no-leader.patch`让官方录制器对声明 `supports_gravity_compensation` 的Robot处理空主臂动作：调用 `send_action({})`释放位置跟踪，并复用原有跳帧/计时分支，不记录缺失动作。其余机器人和有效动作的处理流程不变。安装脚本自动应用并备份为 `lerobot_record.py.before_openapplearm_no_leader`。遥操默认处理器保留空字典，无需修改官方遥操脚本。
+`lerobot-0.7.0-record-no-leader.patch`让官方录制器对声明 `supports_gravity_compensation` 的Robot处理空主臂动作：调用 `send_action({})`保持最后有效目标及重力补偿，并复用原有跳帧/计时分支，不记录缺失动作。其余机器人和有效动作的处理流程不变。安装脚本自动应用并备份为 `lerobot_record.py.before_openapplearm_no_leader`。遥操默认处理器保留空字典，无需修改官方遥操脚本。
 
 ## 控制API
 

@@ -40,7 +40,7 @@ PMAX、VMAX、TMAX分别决定MIT位置、速度和前馈力矩的编码幅值�
 
 ## 重力补偿
 
-主程序的 `OpenAppleArmRobot` 默认开启持续重力补偿：连接并允许运动后，后台循环通过原有LeRobot MIT接口发送全量g(q)。有新动作时执行位置控制＋重力前馈；连续0.25秒没有动作或收到空动作 `{}` 时，手臂立即切回Kp=0、Kd=0.2，可手动拖动，补偿循环继续运行。夹爪保持最后位置，不参与重力模型。`action_timeout_s`、`gravity_rate_hz`、`gravity_kd`和`gravity_urdf`可配置；`gravity_compensation: false`显式恢复原有位置控制。
+主程序的 `OpenAppleArmRobot` 默认开启持续重力补偿：连接并允许运动后，后台循环通过原有LeRobot MIT接口发送全量g(q)。尚未收到第一个有效动作时，手臂使用Kp=0、Kd=0.2的纯重力补偿；收到位置动作后执行位置控制＋重力前馈，并保持最后有效目标和增益，直到新动作替换。主臂静止仍持续产生相同角度的有效动作；没有新动作或收到空动作 `{}` 都不切换模式、不改变电机使能。夹爪保持最后位置，不参与重力模型。`gravity_rate_hz`、`gravity_kd`和`gravity_urdf`可配置；`gravity_compensation: false`显式恢复原有位置控制。
 
 主臂插件允许启动时无信号，并以只读方式每1秒重试；信号恢复后重新提交位置动作，仍执行原有目标跳变检查。官方遥操入口可直接使用；官方录制入口通过安装脚本应用的小补丁跳过缺少主臂动作的时段，不产生虚构示教帧。正常退出、显式断开和从臂故障仍停止循环并尝试失能；只读连接不启动补偿。
 
@@ -77,6 +77,8 @@ python -m lerobot_robot_openapplearm.gravity_compensation --side both
 [插件说明](lerobot_openapplearm/README.md)包含API、标定、相机及CLI入口。插件对外使用rad、rad/s、N·m，原生电机API使用度、度/秒、N·m。
 
 主程序默认读取官方OpenArm标定目录：从臂ID `my_openarm_follower`，主臂ID `my_openarm_leader`，各读取 `<id>_left.json`、`<id>_right.json`。目录、分侧ID和标定命令见[插件说明](lerobot_openapplearm/README.md#标定与cli)。
+
+不需要每次启动程序都重新标零。普通连接复用已有标定记录，不发送设零命令；前提是电机实际零点仍与URDF对应。JSON不是硬件零点备份，加载它不会恢复丢失的电机零点。电机重新上电后可在已知姿态只读核对反馈；若零点不再对应、换电机或重新装配，再显式标定。
 
 官方标定只记录硬件设零，默认±90°字段不是实测软限位。主程序继续使用配置中的SI方向、偏置和限位；旧自定义标定可显式选择 `calibration_format: si`。运动所需的坐标映射和范围须与实际装配匹配。
 

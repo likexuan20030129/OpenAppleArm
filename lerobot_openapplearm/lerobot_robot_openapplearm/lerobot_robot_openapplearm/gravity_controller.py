@@ -13,7 +13,7 @@ LOG = logging.getLogger(__name__)
 
 
 class GravityController:
-    """Serialize CAN with Robot calls; expire actions into pure gravity mode."""
+    """Serialize CAN with Robot calls and keep the last valid position action."""
 
     def __init__(self, buses, specs, config, lock, on_error):
         self.buses, self.specs, self.config = buses, specs, config
@@ -26,12 +26,8 @@ class GravityController:
         self.positions, self.targets, self.applied = {}, {}, {}
         self.velocities, self.extra_torques = {}, {}
         self.feedback_at = 0.
-        self.action_at = None
+        self.has_action = False
         self.mode = None
-
-    @property
-    def action_active(self):
-        return self.action_at is not None and time.monotonic()-self.action_at < self.config.action_timeout_s
 
     def set_mode(self, active):
         if active == self.mode:
@@ -60,7 +56,7 @@ class GravityController:
     def _apply(self):
         if self.stop_event.is_set():
             raise RuntimeError('Gravity controller is stopped')
-        active = self.action_active
+        active = self.has_action
         self.set_mode(active)
         targets = {n:self.targets[n] if active or n.endswith('gripper') else
                    min(max(self.positions[n], s.min_rad), s.max_rad) for n,s in self.specs.items()}
@@ -101,12 +97,7 @@ class GravityController:
             self.snapshot()
             self.targets = dict(targets)
             self.velocities, self.extra_torques = dict(velocities), dict(torques)
-            self.action_at = time.monotonic()
-            return self._apply()
-
-    def clear_action(self):
-        with self.lock:
-            self.action_at = None
+            self.has_action = True
             return self._apply()
 
     def start(self, initial):

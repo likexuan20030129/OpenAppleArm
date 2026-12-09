@@ -39,8 +39,7 @@ class PersistentGravityTests(unittest.TestCase):
     def robot(self, motion=True, sides=('left', 'right')):
         config = OpenAppleArmRobotConfig(
             id='gravity_test', calibration_format='si', calibration_dir=self.root,
-            buses={s:BusConfig(backend='mock', channel='mock_'+s) for s in sides},
-            action_timeout_s=.05)
+            buses={s:BusConfig(backend='mock', channel='mock_'+s) for s in sides})
         robot = OpenAppleArmRobot(config)
         self.addCleanup(robot.disconnect)
         for bus in robot.buses.values():
@@ -78,7 +77,7 @@ class PersistentGravityTests(unittest.TestCase):
         self.wait_for(lambda: abs(native.torques['left_joint_4']-before) > .01)
         self.assertIsNone(robot._fault)
 
-    def test_action_timeout_releases_tracking_and_drops_extra_feedforward(self):
+    def test_missing_actions_keep_last_target_gains_and_feedforward(self):
         robot = self.robot(sides=('left',))
         bus = robot.buses['left']
         action = robot.get_observation()
@@ -86,19 +85,26 @@ class PersistentGravityTests(unittest.TestCase):
         applied = robot.send_action(action, torques={'left_joint_4':.3})
         self.assertEqual(set(applied), set(robot.action_features))
         self.assertEqual(bus.gains['left_joint_4'][0], robot.config.kp)
-        self.wait_for(lambda: robot._gravity.mode is False)
+        old = robot._gravity.feedback_at
+        self.wait_for(lambda: robot._gravity.feedback_at > old+.3)
+        with robot._control_lock:
+            expected = robot._gravity.feedforward(
+                robot._gravity.positions, {'left_joint_4':.3})['left_joint_4']
+            self.assertAlmostEqual(bus.native.torques['left_joint_4'], expected)
+            self.assertEqual(robot._gravity.targets['left_joint_4'], action['left_joint_4.pos'])
+        self.assertEqual(bus.gains['left_joint_4'], (robot.config.kp, robot.config.kd))
+        self.assertEqual(bus.gains['left_gripper'][0], robot.config.kp)
+        self.assertEqual(bus.native.enabled, set(bus.joints))
+        # Empty samples also preserve the same target and gains.
+        self.assertEqual(robot.send_action({}), applied)
+        self.assertTrue(robot._gravity.mode)
+        self.assertTrue(bus.native.enabled)
+        self.assertFalse(any(c[0] == 'disable_torque' for c in bus.native.calls))
+        # A stationary leader still supplies valid position samples.
+        self.assertEqual(robot.send_action(action), applied)
         with robot._control_lock:
             expected = robot._gravity.feedforward(robot._gravity.positions)['left_joint_4']
             self.assertAlmostEqual(bus.native.torques['left_joint_4'], expected)
-        self.assertEqual(bus.gains['left_joint_4'], (0., .2))
-        self.assertEqual(bus.gains['left_gripper'][0], robot.config.kp)
-        self.assertEqual(bus.native.enabled, set(bus.joints))
-        # A new action resumes tracking, and an explicit missing sample releases it immediately.
-        robot.send_action(robot.get_observation())
-        self.assertTrue(robot._gravity.mode)
-        robot.send_action({})
-        self.assertFalse(robot._gravity.mode)
-        self.assertTrue(bus.native.enabled)
 
     def test_startup_supplies_gravity_immediately_after_each_enable(self):
         robot = self.robot(sides=('left',))
@@ -204,6 +210,9 @@ class PersistentGravityTests(unittest.TestCase):
 
         def get_action():
             action = actions.pop(0)
+            if not action:
+                self.assertTrue(robot._gravity.mode)
+                self.assertEqual(robot.buses['left'].gains['left_joint_4'][0], robot.config.kp)
             if not actions:
                 events['exit_early'] = True
             return action

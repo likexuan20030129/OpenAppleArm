@@ -294,12 +294,7 @@ class OpenAppleArmRobot(CalibrationMixin, Robot):
         if not self._can_drive:raise PermissionError('Physical control requires calibration and allow_motion')
         if self._fault is not None:raise RuntimeError(f'Controller stopped: {self._fault}')
         if not action and self._gravity is not None:
-            try:
-                self._target=self._gravity.clear_action()
-            except BaseException as exc:
-                self._stop(exc)
-                raise
-            return {f'{n}.pos':self._target[n] for n in self.joint_names}
+            return self.hold()
         if set(action)!=set(self.action_features):raise ValueError('Provide exactly every selected .pos action')
         velocities,torques=velocities or {},torques or {}
         if (velocities.keys()|torques.keys())-set(self.joint_names):
@@ -307,7 +302,7 @@ class OpenAppleArmRobot(CalibrationMixin, Robot):
         if not all(math.isfinite(v) for v in (*velocities.values(),*torques.values())):
             raise ValueError('Velocity/torque must be finite')
         target={n:float(action[f'{n}.pos']) for n in self.joint_names}
-        baseline=self._gravity.positions if self._gravity is not None and not self._gravity.action_active else self._target
+        baseline=self._gravity.positions if self._gravity is not None and not self._gravity.has_action else self._target
         for n,q in target.items():
             spec=self._joint_specs[n]
             if not math.isfinite(q) or not spec.min_rad<=q<=spec.max_rad:
