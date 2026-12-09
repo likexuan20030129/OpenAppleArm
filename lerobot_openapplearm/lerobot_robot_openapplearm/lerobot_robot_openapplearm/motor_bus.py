@@ -203,9 +203,11 @@ class MotorBus:
             native[name]=(kp,kd,self._goal(name,q),math.degrees(spec.direction*dq),spec.direction*tau)
         self.native.sync_write_mit(native)
 
-    def enable(self,names=None):
+    def enable(self,names=None,*,torques=None):
         self._motion_allowed()
         names=self._names(names)
+        if torques is not None and (set(torques)-set(names) or not all(math.isfinite(t) for t in torques.values())):
+            raise ValueError('Startup torques must be finite and belong to selected motors')
         if self.enabled_by_us:raise RuntimeError('Disable the previous selected motors first')
         positions=self.read_positions(names)
         for n,q in positions.items():
@@ -219,10 +221,17 @@ class MotorBus:
         self.read_positions(names)
         self.enabled_by_us.update(names)  # cleanup even if enable raises partway
         try:
-            self.native.enable_torque(names)
+            if torques is None:
+                self.native.enable_torque(names)
+            else:
+                for n in names:
+                    self.native.enable_torque(n)
+                    q=min(max(positions[n],self.joints[n].min_rad),self.joints[n].max_rad)
+                    self.native.write_mit(n,*self.gains[n],self._goal(n,q),0.,self.joints[n].direction*torques.get(n,0.))
             self.native.sync_write('Kp',{n:self.gains[n][0] for n in names})
             self.native.sync_write('Kd',{n:self.gains[n][1] for n in names})
-            self.write_positions({n:min(max(q,self.joints[n].min_rad),self.joints[n].max_rad) for n,q in positions.items()})
+            if torques is None:
+                self.write_positions({n:min(max(q,self.joints[n].min_rad),self.joints[n].max_rad) for n,q in positions.items()})
         except BaseException:
             self.disable(names)
             raise

@@ -45,6 +45,7 @@ def main():
          "lerobot-0.7.0-openarm-leader-connect.patch", ".py.before_openapplearm_connect"),
         ("lerobot/robots/openarm_follower/openarm_follower.py",
          "lerobot-0.7.0-openarm-follower-connect.patch", ".py.before_openapplearm_connect"),
+        ("lerobot/scripts/lerobot_record.py", "lerobot-0.7.0-record-no-leader.patch", ".py.before_openapplearm_no_leader"),
     ):
         target = Path(package.locate_file(source)).resolve()
         apply_patch(target, patch_dir / patch_name, backup_suffix)

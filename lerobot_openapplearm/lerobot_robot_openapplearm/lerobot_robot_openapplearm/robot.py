@@ -1,4 +1,4 @@
-"""LeRobot robot plugin with synchronous documented motor position APIs."""
+"""LeRobot position actions with continuous gravity compensation."""
 from __future__ import annotations
 
 import copy
@@ -6,6 +6,7 @@ import json
 import logging
 import math
 from pathlib import Path
+from threading import RLock
 import time
 
 
@@ -14,6 +15,7 @@ from lerobot.robots.robot import Robot
 
 from .config_robot import JOINT_NAMES, OpenAppleArmRobotConfig, validate_layout
 from .motor_bus import MotorBus
+from .gravity_controller import GravityController
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +164,7 @@ class CalibrationMixin:
 
 
 class OpenAppleArmRobot(CalibrationMixin, Robot):
-    """Synchronous position control through the documented LeRobot motor API."""
+    """Position control and gravity compensation through LeRobot's motor API."""
     config_class = OpenAppleArmRobotConfig
     name = "openapplearm"
     supports_position_hold = True
@@ -180,6 +182,11 @@ class OpenAppleArmRobot(CalibrationMixin, Robot):
         self._connected = self._can_drive = False
         self._target = {}
         self._fault = None
+        self._control_lock = RLock()
+        self._gravity = None
+
+    @property
+    def supports_gravity_compensation(self):return self.config.gravity_compensation
 
     @property
     def joint_names(self):return tuple(n for n in JOINT_NAMES if n in self._joint_specs)
@@ -202,6 +209,9 @@ class OpenAppleArmRobot(CalibrationMixin, Robot):
     def configure(self):
         """Only in-memory Kp/Kd settings, via LeRobot.sync_write()."""
         if self._can_drive:
+            if self._gravity is not None:
+                self._gravity.set_mode(False)
+                return
             for bus in self.buses.values():
                 bus.set_gains({n:(self.config.kp_overrides.get(n,self.config.kp),
                                  self.config.kd_overrides.get(n,self.config.kd)) for n in bus.joints})
@@ -226,9 +236,15 @@ class OpenAppleArmRobot(CalibrationMixin, Robot):
                 self._target[n]=min(max(q,spec.min_rad),spec.max_rad)
             for cam in self.cameras.values():cam.connect()
             self._can_drive=calibrate and all(b.config.backend=='mock' or b.config.allow_motion for b in self.buses.values())
+            if self._can_drive and self.config.gravity_compensation:
+                self._gravity=GravityController(self.buses,self._joint_specs,self.config,self._control_lock,self._stop)
             self.configure()
             if self._can_drive:
-                for bus in self.buses.values():bus.enable()
+                torque=self._gravity.feedforward(self._target) if self._gravity else None
+                for bus in self.buses.values():
+                    bus.enable(torques={n:torque[n] for n in bus.joints} if torque is not None else None)
+                if self._gravity is not None:
+                    self._gravity.start(self._target)
         except BaseException:
             self.disconnect()
             raise
@@ -242,7 +258,7 @@ class OpenAppleArmRobot(CalibrationMixin, Robot):
         if not self.is_connected:raise RuntimeError('Robot is disconnected')
         if self._fault is not None:raise RuntimeError(f'Controller stopped: {self._fault}')
         try:
-            positions=self._read_positions()
+            positions=self._gravity.snapshot() if self._gravity is not None else self._read_positions()
             for n,q in positions.items():
                 spec=self._joint_specs[n];tol=self.config.measured_limit_tolerance_rad
                 if not spec.min_rad-tol<=q<=spec.max_rad+tol:
@@ -259,18 +275,31 @@ class OpenAppleArmRobot(CalibrationMixin, Robot):
 
     def _stop(self,error):
         self._fault=error
+        if self._gravity is not None:self._gravity.stop_event.set()
         failures=[]
-        for bus in self.buses.values():
-            if bus.needs_disable:
-                try:bus.disable()
-                except Exception as exc:failures.append(str(exc))
+        with self._control_lock:
+            for bus in self.buses.values():
+                if bus.needs_disable:
+                    try:bus.disable()
+                    except Exception as exc:failures.append(str(exc))
         if failures:raise RuntimeError(f'{error}; disable commands failed: {failures}') from error
 
     def send_action(self,action,*,velocities=None,torques=None):
         """Position actions, optionally with joint rad/s and N.m feedforward."""
+        with self._control_lock:
+            return self._send_action(action,velocities=velocities,torques=torques)
+
+    def _send_action(self,action,*,velocities=None,torques=None):
         if not self.is_connected:raise RuntimeError('Robot is disconnected')
         if not self._can_drive:raise PermissionError('Physical control requires calibration and allow_motion')
         if self._fault is not None:raise RuntimeError(f'Controller stopped: {self._fault}')
+        if not action and self._gravity is not None:
+            try:
+                self._target=self._gravity.clear_action()
+            except BaseException as exc:
+                self._stop(exc)
+                raise
+            return {f'{n}.pos':self._target[n] for n in self.joint_names}
         if set(action)!=set(self.action_features):raise ValueError('Provide exactly every selected .pos action')
         velocities,torques=velocities or {},torques or {}
         if (velocities.keys()|torques.keys())-set(self.joint_names):
@@ -278,20 +307,24 @@ class OpenAppleArmRobot(CalibrationMixin, Robot):
         if not all(math.isfinite(v) for v in (*velocities.values(),*torques.values())):
             raise ValueError('Velocity/torque must be finite')
         target={n:float(action[f'{n}.pos']) for n in self.joint_names}
+        baseline=self._gravity.positions if self._gravity is not None and not self._gravity.action_active else self._target
         for n,q in target.items():
             spec=self._joint_specs[n]
             if not math.isfinite(q) or not spec.min_rad<=q<=spec.max_rad:
                 raise ValueError(f'{n}: target outside joint limits')
-            if abs(q-self._target[n])>self.config.max_target_step_rad:
+            if abs(q-baseline[n])>self.config.max_target_step_rad:
                 raise ValueError(f'{n}: target jump exceeds max_target_step_rad')
         try:
-            applied={}
-            for bus in self.buses.values():
-                kwargs={}
-                if velocities or torques:
-                    kwargs=dict(velocities={n:v for n,v in velocities.items() if n in bus.joints},
-                                torques={n:v for n,v in torques.items() if n in bus.joints})
-                applied.update(bus.write_positions({n:target[n] for n in bus.joints},**kwargs))
+            if self._gravity is not None:
+                applied=self._gravity.submit(target,velocities,torques)
+            else:
+                applied={}
+                for bus in self.buses.values():
+                    kwargs={}
+                    if velocities or torques:
+                        kwargs=dict(velocities={n:v for n,v in velocities.items() if n in bus.joints},
+                                    torques={n:v for n,v in torques.items() if n in bus.joints})
+                    applied.update(bus.write_positions({n:target[n] for n in bus.joints},**kwargs))
         except BaseException as exc:
             self._stop(exc)
             raise
@@ -299,9 +332,17 @@ class OpenAppleArmRobot(CalibrationMixin, Robot):
         return {f'{n}.pos':applied[n] for n in self.joint_names}
 
     def hold(self):
+        if self._gravity is not None:
+            if self._fault is not None:raise RuntimeError(f'Controller stopped: {self._fault}')
+            with self._control_lock:
+                return {f'{n}.pos':self._gravity.applied[n] for n in self.joint_names}
         return self.send_action({f'{n}.pos':q for n,q in self._target.items()})
 
     def disconnect(self):
+        self._can_drive=False
+        if self._gravity is not None:
+            self._gravity.stop()
+            self._gravity=None
         errors=[]
         for bus in self.buses.values():
             try:bus.disconnect()

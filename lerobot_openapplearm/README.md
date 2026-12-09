@@ -9,6 +9,10 @@
 - `MotorBus.write_mit({joint: (kp, kd, q, dq, tau)})`发送完整MIT命令。额外前馈不会自动成为录制数据的动作特征。
 - 默认从臂ID1/2为dm8009、3/4为dm4340、5–8为dm4310，主臂为dmh3510；反馈ID=0x10+ID。
 
+主程序默认 `gravity_compensation: true`。完成运动连接后，独立线程在同一组总线上请求100Hz读取姿态、计算全量g(q)并发送MIT前馈；所有从臂读写共用锁。`send_action()`收到位置目标时使用配置Kp/Kd并叠加重力，显式 `torques` 继续作为额外关节前馈。连续 `action_timeout_s: 0.25` 秒没有新动作，或收到 `{}`，手臂切回Kp=0、`gravity_kd: 0.2`的重力补偿；夹爪保持最后位置。动作过期后不保留额外速度或前馈。后台读取也应用原有反馈检查和软限位，故障会停止并尝试失能；显式断开会先结束线程。
+
+`openapplearm_leader`默认 `allow_missing_signals: true`，主臂缺失时返回空动作、保留会话，以 `retry_interval_s: 1.0` 只读重连；`signal_available`表示当前是否有有效样本。缺少主臂标定同样不生成动作，不会自动设零；恢复后仍核对标定。设置 `allow_missing_signals: false` 可要求主臂必须在线。缺信号不停止从臂补偿，真正的从臂通信或限位故障仍走退出清理。
+
 `configs/hardware.example.yaml`为硬件配置示例，默认 `allow_motion: false`。运动配置需填写实际接口、坐标和相机设备，并显式允许运动。
 
 只读连接使用 `connect(handshake=False)`，退出使用 `disconnect(disable_torque=False)`。原生批量读取丢包时可能返回缓存，不能据此判断全部电机通信通过；公开API没有硬件使能位或电机采样时间。
@@ -56,6 +60,8 @@ python lerobot_openapplearm/tests/check_hardware.py --mock-flow
 
 双臂默认状态和位置动作均为16维（含两只夹爪），关节单位为rad；相机通过特征接口加入观测。`send_action()` 返回传给驱动的裁剪后位置目标，便于官方部署保留正确的目标；这不代表实测位置或电机ACK。
 
+官方遥操、录制和部署都通过同一Robot后台循环保持重力补偿。录制器的安装补丁仅对声明支持重力补偿的机器人处理空主臂动作：释放位置跟踪并跳过该帧，不把补偿目标当作示教动作。数据仍为官方格式；缺信号时段不计为有效示教样本。
+
 在仓库根目录按官方流程执行，配置中的接口、相机和数据集名使用实际值：
 
 ```bash
@@ -68,6 +74,6 @@ lerobot-rollout --config_path=lerobot_openapplearm/policies/act.yaml
 
 `policies/act.yaml`、`diffusion.yaml`、`smolvla.yaml`为官方部署入口的示例，使用上述官方标定路径和各自训练输出目录。部署时保留完整 `pretrained_model` 目录及其预/后处理器；关节集合、动作顺序、单位、相机名称和任务描述须与训练数据对应。示例默认不允许运动，使用前填写与训练一致的 `robot.cameras` 和实机配置。
 
-离线检查已覆盖77项回归，以及原生采集（三路RGB、2段18帧）、小型ACT单步训练、检查点/处理器保存和原生rollout。该模型仅用于验证流程，未验证任务效果或实机部署。
+离线检查覆盖驱动与标定回归、主臂信号中断/恢复、持续重力补偿和官方遥操/录制循环。此前也已验证原生采集（三路RGB、2段18帧）、小型ACT单步训练、检查点/处理器保存和原生rollout。该模型仅用于验证流程，未验证任务效果或实机部署。
 
 当前重力补偿默认全量g(q)、Kp0/Kd0.2、不缓升，保留角度软限位，已取消预测速度超限退出。2026-12-05用户确认左J4的TMAX映射参数高了10倍，校正后补偿恢复正常；软件没有通过翻转方向或削弱重力矩来规避该问题。

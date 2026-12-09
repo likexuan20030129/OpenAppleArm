@@ -88,6 +88,8 @@ class OfficialCalibrationTests(unittest.TestCase):
         for leader in (False, True):
             config = self.config(leader)
             self.save(config, ('left',))
+            if leader:
+                config.allow_missing_signals = False
             obj = self.device(config, leader)
             self.assertFalse(obj.is_calibrated)
             with self.assertRaisesRegex(RuntimeError, f'{config.id}_right.json'):

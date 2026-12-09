@@ -1,0 +1,25 @@
+# Follower uses the production plugin's defaults for motors, SI mapping, limits,
+# Kp=5, Kd=0.2, max_target_step_rad=0.25 and continuous gravity feedforward.
+# Prefer --robot-config=<your real config.yaml> if you have hardware overrides.
+robot:
+  type: openapplearm
+  id: my_openarm_follower
+  calibration_format: lerobot
+  buses:
+    left: {channel: can0, allow_motion: false}
+    right: {channel: can1, allow_motion: false}
+  cameras:
+    # Left/right corrected from the user's image check on 2026-12-05.
+    # Physical hub ports: left=4.3, right=4.2. Video numbers changed on replug.
+    # Request camera-side MJPEG so two 720p30 streams fit the USB2 connection.
+    left_wrist: {type: opencv, index_or_path: /dev/v4l/by-path/pci-0000:00:14.0-usb-0:4.3:1.0-video-index0, fps: 30, width: 1280, height: 720, fourcc: MJPG, warmup_s: 3}
+    right_wrist: {type: opencv, index_or_path: /dev/v4l/by-path/pci-0000:00:14.0-usb-0:4.2:1.0-video-index0, fps: 30, width: 1280, height: 720, fourcc: MJPG, warmup_s: 3}
+    front:
+      type: intelrealsense
+      serial_number_or_name: Intel RealSense D435I
+      fps: 30
+      width: 1280
+      height: 720
+      warmup_s: 3
+      use_rgb: true
+      use_depth: false

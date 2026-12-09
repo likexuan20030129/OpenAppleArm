@@ -86,6 +86,11 @@ class OpenAppleArmRobotConfig(RobotConfig):
     measured_limit_tolerance_rad: float = math.radians(0.5)
     camera_max_age_ms: int = 250
     calibration_units: str = "rad"
+    gravity_compensation: bool = True
+    gravity_urdf: Path = DEFAULT_URDF
+    gravity_rate_hz: float = 100.
+    gravity_kd: float = 0.2
+    action_timeout_s: float = 0.25
 
     def __post_init__(self):
         super().__post_init__()
@@ -93,6 +98,12 @@ class OpenAppleArmRobotConfig(RobotConfig):
         # Selecting one bus also selects its eight joints.
         self.joints = {n: s for n, s in self.joints.items() if n.split("_")[0] in self.buses}
         validate_layout(self.buses, self.joints)
+        if type(self.gravity_compensation) is not bool:
+            raise ValueError('gravity_compensation must be bool')
+        if any(not math.isfinite(v) or v <= 0 for v in (self.gravity_rate_hz, self.action_timeout_s)):
+            raise ValueError('gravity rate and action timeout must be positive')
+        if not math.isfinite(self.gravity_kd) or not 0 <= self.gravity_kd <= 5:
+            raise ValueError('gravity_kd must be in 0..5')
         if any(not math.isfinite(v) or v <= 0 for v in (
             self.max_target_step_rad, self.camera_max_age_ms,
             self.measured_limit_tolerance_rad

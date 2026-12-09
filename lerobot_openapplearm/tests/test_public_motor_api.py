@@ -28,7 +28,7 @@ class PublicApiTests(unittest.TestCase):
 
     def robot(self, motion=True, cameras=None):
         register_mock_devices()
-        cfg=OpenAppleArmRobotConfig(id='test',calibration_format='si',calibration_dir=Path(self.tmp.name),
+        cfg=OpenAppleArmRobotConfig(id='test',calibration_format='si',calibration_dir=Path(self.tmp.name),gravity_compensation=False,
             buses={'left':BusConfig(backend='mock',channel='mock_left')},cameras=cameras or {})
         obj=OpenAppleArmRobot(cfg)
         self.addCleanup(obj.disconnect)

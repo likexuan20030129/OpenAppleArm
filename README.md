@@ -40,6 +40,12 @@ PMAX、VMAX、TMAX分别决定MIT位置、速度和前馈力矩的编码幅值�
 
 ## 重力补偿
 
+主程序的 `OpenAppleArmRobot` 默认开启持续重力补偿：连接并允许运动后，后台循环通过原有LeRobot MIT接口发送全量g(q)。有新动作时执行位置控制＋重力前馈；连续0.25秒没有动作或收到空动作 `{}` 时，手臂立即切回Kp=0、Kd=0.2，可手动拖动，补偿循环继续运行。夹爪保持最后位置，不参与重力模型。`action_timeout_s`、`gravity_rate_hz`、`gravity_kd`和`gravity_urdf`可配置；`gravity_compensation: false`显式恢复原有位置控制。
+
+主臂插件允许启动时无信号，并以只读方式每1秒重试；信号恢复后重新提交位置动作，仍执行原有目标跳变检查。官方遥操入口可直接使用；官方录制入口通过安装脚本应用的小补丁跳过缺少主臂动作的时段，不产生虚构示教帧。正常退出、显式断开和从臂故障仍停止循环并尝试失能；只读连接不启动补偿。
+
+下面的独立测试入口保留用于调试，和主程序共用重力模型及软限位函数。两者不要同时写入同一批电机。
+
 ```bash
 # 离线计算，不打开CAN
 python -m lerobot_robot_openapplearm.gravity_compensation --offline --side left
@@ -83,6 +89,9 @@ python -m lerobot_robot_openapplearm.gravity_compensation --side both
 - 用户确认两臂通信与官方标定已完成；右臂重力补偿正常，左J4在校正TMAX后也恢复正常。未为左臂增加单独倍率或修改URDF方向。
 - Linux DMTool 2.2.2.2在本机遗漏gsusb转换器；修复USB权限后，官方2.1.9.4已验证可发现设备。本机入口为 `/home/likexuan/.local/bin/dmtool-gsusb`。
 - 离线回归、虚拟CAN、模拟采集/视频回读及原生策略流程已验证；测试模型只用于接通流程，不代表任务效果或实机策略部署验收。
+- 2026-12-05已验证假主臂保持启动姿态的双臂实机数采：两只手腕RGB各320×240、15 FPS，10秒150帧，实测循环14.97 Hz，16维动作/状态及两路视频回读通过。D435i使用USB2线，单独低画质取流仍超时，本次经用户选择排除；数据为测试目标，不是人工示教。记录保存在`OpenAppleArm_Dataset/fake_leader_wrists_20261205_01/`。
+- 同日用户确认上述样本左右图像标签反了；当时已改为左`/dev/video4`、右`/dev/video6`，两腕请求1280×720、30 FPS、MJPEG。新一段实机数采10秒300帧、16维动作/状态及视频回读通过，保存在`OpenAppleArm_Dataset/fake_leader_wrists_720p30_20261205_01/`。独立取流左约30 FPS、右约25 FPS；数据集30 Hz采样时间线不代表每路每秒都有30张新曝光画面。D435i仍未加入该次录制。
+- 2026-12-06 D435i重新连接为USB3（5000 Mbps）后恢复出图，三路RGB均为1280×720、请求30 FPS。右J4初始约−0.40°触发既有连接限位，用户手动调整后完成三路实机数采及回读，记录保存在`OpenAppleArm_Dataset/fake_leader_three_cameras_720p30_20261206_02/`。重新插拔后手腕视频编号变化，现按昨日确认的物理端口固定`by-path`：左4.3、右4.2；独立取流双腕各约20 FPS、D435i约30 FPS，深度未开启。
 
 ## 验证
 
@@ -93,5 +102,7 @@ python -m pip check
 ```
 
 模拟入口显式注册测试设备，不回退替代实机。TorchCodec需要系统FFmpeg共享库；模拟视频回读使用PyAV。
+
+未接主臂时，可使用[测试目录中的假主臂数采入口](lerobot_openapplearm/tests/README.md)，复用当前从臂插件和官方录制器。默认只打印计划；`--run`会实际使能并发送固定位置目标，`--mock --run`用于离线验证。
 
 本机独立电机工具位于 `/home/likexuan/Documents/damiao_motor_tests/`，不随本仓库分发：`motor_test.py --mode read --side both`只读两侧ID1–8，`run_both_arms_wiggle.sh`先完成预检，再先左后右逐关节摆动。独立工具中的 `gravity_compensation.py` 是上述模块的启动入口。
