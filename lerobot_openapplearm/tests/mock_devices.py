@@ -62,8 +62,8 @@ class MockDamiaoMotorsBus:
         if self.animate_leader and motor not in self.frozen:
             # A small trajectory inside nominal URDF limits, for CLI smoke tests.
             elapsed = time.monotonic()-self.started
-            side_negative = motor.startswith('right_') and motor.endswith('gripper')
-            self.positions[motor] = (-1 if side_negative else 1)*math.degrees(.025*(1-math.cos(.6*elapsed)))
+            negative = motor.endswith(('_joint_2', '_joint_3', '_joint_4', '_joint_5')) or motor == 'left_gripper'
+            self.positions[motor] = (-1 if negative else 1)*math.degrees(.025*(1-math.cos(.6*elapsed)))
 
     def read(self, data_name, motor, *, timeout=None, fresh=False):
         self.log('read', data_name, motor)
@@ -82,6 +82,23 @@ class MockDamiaoMotorsBus:
         self.log('read_state', motor, timeout, fresh)
         self._prepare_read(motor)
         return self.state(motor)
+
+    def sync_read_all_states(self, motors=None, *, num_retry=0, fresh=False, timeout=None):
+        names = self.names(motors)
+        self.log('sync_read_all_states', tuple(names), fresh)
+        states = {}
+        for name in names:
+            if name in self.missing:
+                continue
+            self._prepare_read(name)
+            states[name] = self.state(name)
+        return states
+
+    def check_dmh3510_mit_limits(self, motors=None, *, write=False, require_mit=False):
+        self.log('check_dmh3510_mit_limits', tuple(self.names(motors)), write, require_mit)
+
+    def store_parameters(self, motors=None):
+        self.log('store_parameters', tuple(self.names(motors)))
 
     def write(self, data_name, motor, value, *, velocity=0., torque=0.):
         self.log('write', data_name, motor, value)
@@ -217,14 +234,22 @@ class MockCamera(Camera):
         self._connected = False
 
 
-def register_mock_devices():
+def register_mock_devices(*, start_follower_open=False):
     """Patch only the explicitly requested test backend, never SocketCAN."""
     from lerobot_robot_openapplearm import motor_bus
     if not getattr(motor_bus.DamiaoMotorsBus, 'test_factory', False):
         real_constructor = motor_bus.DamiaoMotorsBus
         def factory(**kwargs):
             if kwargs.get('can_interface') == 'openapplearm_mock':
-                return MockDamiaoMotorsBus(**kwargs)
+                bus = MockDamiaoMotorsBus(**kwargs)
+                if start_follower_open and not bus.animate_leader:
+                    from lerobot_robot_openapplearm.config_robot import default_joints
+                    specs = default_joints()
+                    if 'left_gripper' in bus.positions:
+                        bus.positions['left_gripper'] = math.degrees(specs['left_gripper'].max_rad)
+                    if 'right_gripper' in bus.positions:
+                        bus.positions['right_gripper'] = math.degrees(specs['right_gripper'].min_rad)
+                return bus
             return real_constructor(**kwargs)
         factory.test_factory = True
         motor_bus.DamiaoMotorsBus = factory
@@ -236,7 +261,7 @@ if __name__ == '__main__':
     import mock_devices
     if len(sys.argv) < 2 or not sys.argv[1].startswith('lerobot.scripts.'):
         raise SystemExit('Usage: python tests/mock_devices.py lerobot.scripts.<entrypoint> [arguments]')
-    mock_devices.register_mock_devices()
     module = sys.argv.pop(1)
+    mock_devices.register_mock_devices(start_follower_open=module.endswith(('lerobot_teleoperate', 'lerobot_record')))
     sys.argv[0] = module
     runpy.run_module(module, run_name='__main__')

@@ -236,7 +236,7 @@ def main(argv=None):
             "target_mode": args.target, "duration_s": args.duration, "episodes": args.episodes,
             "fps": args.fps, "run_root": str(run_root), "robot": plain_data(draccus.encode(config)),
             "opencv_threads": args.opencv_threads,
-            "gravity_feedforward": False, "will_enable_motors": args.run,
+            "gravity_feedforward": config.gravity_compensation, "will_enable_motors": args.run,
             "action_source": "constant software targets in rad; not measured positions or ACK",
             "observation_source": "follower feedback and camera frames"}
     print(yaml.safe_dump(plan, sort_keys=False, allow_unicode=True), flush=True)
@@ -259,7 +259,8 @@ def main(argv=None):
               "passed": False, "physical_hardware_accessed": not args.mock}
     try:
         from lerobot.scripts.lerobot_record import record
-        print("Starting official LeRobot record: position commands, zero velocity/torque feedforward.", flush=True)
+        print(f"Starting official LeRobot record: position commands, zero target velocity; "
+              f"gravity feedforward={config.gravity_compensation}.", flush=True)
         record(cfg)
         report["dataset_readback"] = verify_recording(
             config, targets, run_root / "dataset", args.repo_id, args.episodes)

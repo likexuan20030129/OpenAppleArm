@@ -91,6 +91,7 @@ class MotorBus:
             use_can_fd=config.fd,bitrate=config.bitrate,data_bitrate=config.data_bitrate)
         self.enabled_by_us=set()  # command ownership, NOT measured motor state
         self.gains={n:(5.,.2) for n in joints}
+        self._last_leader_keepalive = -math.inf
 
     @property
     def is_connected(self):return self.native.is_connected
@@ -105,7 +106,14 @@ class MotorBus:
     def connect(self):
         if self.is_connected:raise RuntimeError('Already connected')
         self.native.connect(handshake=False)  # public option: default handshake enables motors
-        try:return self.read_positions()
+        try:
+            if self.role == 'leader' and self.config.backend == 'socketcan':
+                h3510 = [name for name, joint in self.joints.items() if joint.model.lower() == 'dmh3510']
+                if self.config.allow_motion and len(h3510) != len(self.joints):
+                    raise ValueError('Active leader feedback requires DMH3510 motors')
+                if h3510:
+                    self.native.check_dmh3510_mit_limits(h3510, require_mit=self.config.allow_motion)
+            return self.read_positions()
         except BaseException:
             self.native.disconnect(disable_torque=False)
             raise
@@ -122,6 +130,8 @@ class MotorBus:
             raise PermissionError('Physical commands require allow_motion=True')
 
     def read_positions(self,names=None):
+        if self.role == 'leader':
+            return {name: state.position for name, state in self.read_states(names).items()}
         # read() raises when there is no response; batch API can return cached values.
         result={}
         for n in self._names(names):
@@ -131,18 +141,52 @@ class MotorBus:
         return result
 
     def read_states(self,names=None):
+        names = self._names(names)
+        if self.role == 'leader':
+            states = self.native.sync_read_all_states(
+                names, num_retry=1, fresh=True, timeout=self.config.state_timeout_s / 2,
+            )
+            missing = set(names) - states.keys()
+            if missing:
+                raise ConnectionError(f'{self.config.channel}: no fresh feedback from {sorted(missing)}')
+            now = time.monotonic()
+            return {name: self._joint_state(name, states[name], now) for name in names}
+
         result={}
-        for n in self._names(names):
+        for n in names:
             started=time.monotonic()
             state=self.native.read_state(n,timeout=self.config.state_timeout_s,fresh=True)
-            q,dq,tau=(float(state[k]) for k in ('position','velocity','torque'))
-            temp=max(float(state['temp_mos']),float(state['temp_rotor']))
-            if not all(math.isfinite(v) for v in (q,dq,tau,temp)) or temp>=70:
-                raise RuntimeError(f'{n}: invalid feedback or temperature >=70 C')
             now=time.monotonic()
             if now-started>self.config.state_timeout_s:raise TimeoutError(f'{n}: telemetry reads exceeded deadline')
-            result[n]=JointState(*motor_to_joint(self.joints[n],math.radians(q),math.radians(dq),tau),now,temp)
+            result[n] = self._joint_state(n, state, now)
         return result
+
+    def _joint_state(self, name, state, timestamp):
+        q, dq, tau = (float(state[key]) for key in ('position', 'velocity', 'torque'))
+        temp = max(float(state['temp_mos']), float(state['temp_rotor']))
+        if not all(math.isfinite(value) for value in (q, dq, tau, temp)) or temp >= 70:
+            raise RuntimeError(f'{name}: invalid feedback or temperature >=70 C')
+        values = motor_to_joint(self.joints[name], math.radians(q), math.radians(dq), tau)
+        return JointState(*values, timestamp, temp)
+
+    def keep_leader_feedback_alive(self, states):
+        """In explicitly authorized active leader mode, keep zero-gain MIT feedback running."""
+        if self.role != 'leader':
+            raise ValueError('Zero-gain feedback is specific to the leader')
+        self._motion_allowed()
+        now = time.monotonic()
+        starting = not self.enabled_by_us
+        if not starting and now - self._last_leader_keepalive < 0.1:
+            return
+        commands = {
+            name: (0., 0., math.degrees(joint.offset_rad + joint.direction * states[name].position), 0., 0.)
+            for name, joint in self.joints.items()
+        }
+        self.native.sync_write_mit(commands)
+        if starting:
+            self.enabled_by_us.update(self.joints)
+            self.native.enable_torque()
+        self._last_leader_keepalive = now
 
     def set_gains(self,values):
         self._motion_allowed()

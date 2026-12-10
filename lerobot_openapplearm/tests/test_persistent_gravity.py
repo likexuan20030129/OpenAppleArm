@@ -1,8 +1,9 @@
 """Exercise signal loss and the real CLI loops without opening physical CAN."""
 import math
+from contextlib import contextmanager
 from pathlib import Path
 import tempfile
-from threading import Lock
+from threading import Event, Lock, Thread, current_thread
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -59,6 +60,93 @@ class PersistentGravityTests(unittest.TestCase):
             leader.buses['left'].native.missing.add('left_joint_4')
         leader.connect()
         return leader
+
+    @contextmanager
+    def paused_feedback(self, robot, error=None):
+        """Pause one worker read without blocking mock CAN in other threads."""
+        control = robot._gravity
+        native = next(iter(robot.buses.values())).native
+        original = native.read_state
+        entered, release = Event(), Event()
+
+        def read(*args, **kwargs):
+            if current_thread() is control.thread and not entered.is_set():
+                entered.set()
+                if not release.wait(2):
+                    raise TimeoutError('Test did not release the feedback read')
+                if error is not None:
+                    raise error
+            return original(*args, **kwargs)
+
+        with patch.object(native, 'read_state', side_effect=read):
+            try:
+                self.assertTrue(entered.wait(1), 'Worker did not enter the read')
+                yield release
+            finally:
+                release.set()
+
+    def test_observation_uses_complete_snapshot_without_waiting_for_can(self):
+        robot = self.robot()
+        completed, errors, observations = Event(), [], []
+
+        def observe():
+            try:
+                observations.append(robot.get_observation())
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                completed.set()
+
+        with self.paused_feedback(robot) as release:
+            observer = Thread(target=observe)
+            observer.start()
+            returned_during_read = completed.wait(.1)
+            release.set()
+            observer.join(2)
+        self.assertFalse(observer.is_alive())
+        self.assertTrue(returned_during_read, 'Observation waited for the CAN lock')
+        self.assertEqual(errors, [])
+        self.assertEqual(set(observations[0]), set(robot.action_features))
+
+    def test_normal_disconnect_during_feedback_is_not_a_control_fault(self):
+        robot = self.robot()
+        control, errors = robot._gravity, []
+
+        def disconnect():
+            try:
+                robot.disconnect()
+            except Exception as exc:
+                errors.append(exc)
+
+        with patch.object(control, 'on_error', wraps=control.on_error) as fault:
+            with self.paused_feedback(robot) as release:
+                closer = Thread(target=disconnect)
+                closer.start()
+                self.assertTrue(control.stop_event.wait(1))
+                release.set()
+                closer.join(2)
+            self.assertFalse(closer.is_alive())
+            self.assertEqual(errors, [])
+            fault.assert_not_called()
+        self.assertIsNone(robot._fault)
+        self.assertFalse(control.thread.is_alive())
+        self.assertTrue(all(not b.native.enabled for b in robot.buses.values()))
+
+    def test_real_read_failure_is_reported_even_when_disconnect_is_requested(self):
+        robot = self.robot(sides=('left',))
+        control = robot._gravity
+        error = ConnectionError('Injected feedback failure during shutdown')
+        with patch.object(control, 'on_error', wraps=control.on_error) as fault:
+            with self.paused_feedback(robot, error) as release:
+                closer = Thread(target=robot.disconnect)
+                closer.start()
+                self.assertTrue(control.stop_event.wait(1))
+                release.set()
+                closer.join(2)
+            self.assertFalse(closer.is_alive())
+            fault.assert_called_once_with(error)
+        self.assertIs(robot._fault, error)
+        self.assertFalse(control.thread.is_alive())
 
     def test_no_actions_keeps_both_arms_enabled_and_updates_gravity_when_dragged(self):
         robot = self.robot()
@@ -147,7 +235,7 @@ class PersistentGravityTests(unittest.TestCase):
         native.positions['left_joint_4'] = -100.
         leader.connect(calibrate=False)
         self.assertTrue(leader.is_connected)
-        self.assertTrue(all(c[0] in ('connect', 'read') for c in native.calls))
+        self.assertTrue(all(c[0] in ('connect', 'sync_read_all_states') for c in native.calls))
 
     def test_robot_calls_and_worker_do_not_read_or_write_can_concurrently(self):
         robot = self.robot(sides=('left',))
@@ -197,7 +285,7 @@ class PersistentGravityTests(unittest.TestCase):
         self.assertEqual(leader.get_action(), {})
         self.assertFalse(leader.signal_available)
         self.assertFalse(native.enabled)
-        self.assertTrue(all(c[0] in ('connect', 'read', 'read_state', 'disconnect') for c in native.calls))
+        self.assertTrue(all(c[0] in ('connect', 'sync_read_all_states', 'disconnect') for c in native.calls))
 
     def test_native_record_skips_missing_samples_and_keeps_gravity_running(self):
         from lerobot.scripts.lerobot_record import record_loop

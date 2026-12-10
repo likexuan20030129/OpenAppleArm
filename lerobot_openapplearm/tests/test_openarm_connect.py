@@ -143,7 +143,7 @@ class NativeConnectTests(unittest.TestCase):
                 self.assert_no_zero(obj.left_arm.bus)
                 self.assert_no_zero(obj.right_arm.bus)
 
-    def run_cli(self, kind, calibrated, recalibrate):
+    def run_cli(self, kind, calibrated, recalibrate, save_to_flash=False):
         from lerobot.scripts.lerobot_calibrate import main
         _, config, paths = self.configuration(kind, calibrated)
         prefix = 'teleop' if kind.endswith('leader') else 'robot'
@@ -154,6 +154,10 @@ class NativeConnectTests(unittest.TestCase):
                          f'--{prefix}.right_arm_config.port=mock_right'])
         else:
             args.append(f'--{prefix}.port=mock_single')
+        if save_to_flash:
+            fields = ('left_arm_config.', 'right_arm_config.') if kind.startswith('bi_') else ('',)
+            args.extend(f'--teleop.{field}save_to_flash=true' for field in fields)
+
         def answer(prompt):
             MockDamiaoMotorsBus.events.append(('ui', 'input', prompt))
             return 'c' if recalibrate and "type 'c'" in prompt else ''
@@ -182,6 +186,34 @@ class NativeConnectTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 for bus in self.run_cli(kind, calibrated=True, recalibrate=False):
                     self.assert_no_zero(bus)
+
+    def test_bimanual_flash_calibration_aligns_limits_and_saves_after_readback(self):
+        for bus in self.run_cli('bi_openarm_leader', calibrated=True, recalibrate=True, save_to_flash=True):
+            commands = [call[0] for call in bus.calls]
+            self.assertEqual(bus.calls[0], ('connect', False))
+            self.assertNotIn('enable_torque', commands)
+            first_read, second_read = (i for i, name in enumerate(commands) if name == 'sync_read_all_states')
+            self.assertLess(commands.index('check_dmh3510_mit_limits'), first_read)
+            self.assertLess(first_read, commands.index('set_zero_position'))
+            self.assertLess(commands.index('set_zero_position'), second_read)
+            self.assertLess(second_read, commands.index('store_parameters'))
+            self.assertLess(commands.index('store_parameters'), commands.index('write_calibration'))
+
+    def test_flash_calibration_stops_when_gripper_does_not_reach_zero(self):
+        original_zero = CalibrationBus.set_zero_position
+
+        def incomplete_zero(bus, motors=None):
+            original_zero(bus, motors)
+            bus.frozen.add('gripper')
+            bus.positions['gripper'] = 12.0
+
+        with patch.object(CalibrationBus, 'set_zero_position', incomplete_zero):
+            with self.assertRaisesRegex(RuntimeError, 'Flash not started.*gripper'):
+                self.run_cli('openarm_leader', calibrated=True, recalibrate=True, save_to_flash=True)
+
+        bus = MockDamiaoMotorsBus.instances[-1]
+        self.assertFalse(bus.is_connected)
+        self.assertFalse(any(call[0] in ('store_parameters', 'write_calibration') for call in bus.calls))
 
     def test_cli_recalibration_sets_zero_only_after_pose_confirmation(self):
         for kind in KINDS:

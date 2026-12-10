@@ -1,0 +1,64 @@
+--- a/lerobot/teleoperators/openarm_leader/openarm_leader.py
++++ b/lerobot/teleoperators/openarm_leader/openarm_leader.py
+@@ -15,6 +15,7 @@
+ # limitations under the License.
+ 
+ import logging
++import math
+ import time
+ 
+ from lerobot.lerobot_types import RobotAction
+@@ -102,9 +103,16 @@
+ 
+         # Connect to CAN bus
+         logger.info(f"Connecting arm on {self.config.port}...")
+-        self.bus.connect()
+-
+-        self.configure()
++        if not calibrate and self.config.save_to_flash:
++            self.bus.connect(handshake=False)
++            try:
++                self.bus.disable_torque()
++            except BaseException:
++                self.bus.disconnect(disable_torque=False)
++                raise
++        else:
++            self.bus.connect()
++            self.configure()
+ 
+         logger.info(f"{self} connected.")
+ 
+@@ -146,10 +154,33 @@
+             "Press ENTER when ready..."
+         )
+ 
++        if self.config.save_to_flash:
++            self.bus.check_dmh3510_mit_limits(write=True)
++            before = self.bus.sync_read_all_states(num_retry=1, fresh=True, timeout=0.1)
++            missing = set(self.bus.motors) - set(before)
++            if missing:
++                raise ConnectionError(f"Cannot set zero; feedback is missing: {sorted(missing)}")
++            logger.info("Positions before hardware zero (degrees): %s",
++                        {motor: float(state["position"]) for motor, state in before.items()})
++
+         # Set current position as zero for all motors
+         self.bus.set_zero_position()
+         logger.info("Arm zero position set.")
+ 
++        if self.config.save_to_flash:
++            time.sleep(0.15)
++            after = self.bus.sync_read_all_states(num_retry=1, fresh=True, timeout=0.1)
++            missing = set(self.bus.motors) - set(after)
++            if missing:
++                raise ConnectionError(f"Zero sent; Flash not started because feedback is missing: {sorted(missing)}")
++            positions = {motor: float(state["position"]) for motor, state in after.items()}
++            logger.info("Positions after hardware zero (degrees): %s", positions)
++            zero_tolerance_deg = math.degrees(0.02)
++            unsettled = {motor: angle for motor, angle in positions.items() if not abs(angle) <= zero_tolerance_deg}
++            if unsettled:
++                raise RuntimeError(f"Zero sent; Flash not started because these angles are not near zero: {unsettled}")
++            self.bus.store_parameters()
++
+         logger.info("Setting range: -90° to +90° by default for all joints")
+         # TODO(Steven, Pepijn): Check if MotorCalibration is actually needed here given that we only use Degrees
+         for motor_name, motor in self.bus.motors.items():

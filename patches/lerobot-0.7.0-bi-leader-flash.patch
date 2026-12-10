@@ -1,0 +1,18 @@
+--- a/lerobot/teleoperators/bi_openarm_leader/bi_openarm_leader.py
++++ b/lerobot/teleoperators/bi_openarm_leader/bi_openarm_leader.py
+@@ -50,6 +50,7 @@
+             can_data_bitrate=config.left_arm_config.can_data_bitrate,
+             motor_config=config.left_arm_config.motor_config,
+             manual_control=config.left_arm_config.manual_control,
++            save_to_flash=config.left_arm_config.save_to_flash,
+             use_velocity_and_torque=config.left_arm_config.use_velocity_and_torque,
+             position_kd=config.left_arm_config.position_kd,
+             position_kp=config.left_arm_config.position_kp,
+@@ -65,6 +66,7 @@
+             can_data_bitrate=config.right_arm_config.can_data_bitrate,
+             motor_config=config.right_arm_config.motor_config,
+             manual_control=config.right_arm_config.manual_control,
++            save_to_flash=config.right_arm_config.save_to_flash,
+             use_velocity_and_torque=config.right_arm_config.use_velocity_and_torque,
+             position_kd=config.right_arm_config.position_kd,
+             position_kp=config.right_arm_config.position_kp,

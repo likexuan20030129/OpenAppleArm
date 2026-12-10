@@ -159,9 +159,13 @@ def inspect_recording(dataset_root, repo_id, expected_episodes=2, fps=15):
                 raise AssertionError(f"Invalid decoded pixels for {name}")
             pixels[name].append(image.astype(float))
     actions = np.stack(actions)
-    if np.max(np.abs(actions)) >= .2:
+    specs = default_joints()
+    neutral = np.zeros(len(JOINT_NAMES))
+    neutral[JOINT_NAMES.index('left_gripper')] = specs['left_gripper'].max_rad
+    neutral[JOINT_NAMES.index('right_gripper')] = specs['right_gripper'].min_rad
+    if np.max(np.abs(actions - neutral)) >= .2:
         raise AssertionError("Mock action magnitude violates the small SI trajectory")
-    for name, spec in default_joints().items():
+    for name, spec in specs.items():
         values = actions[:, JOINT_NAMES.index(name)]
         if np.min(values) < spec.min_rad-1e-6 or np.max(values) > spec.max_rad+1e-6:
             raise AssertionError(f"Recorded action crosses the V2 joint limits: {name}")
@@ -203,7 +207,7 @@ def inspect_recording(dataset_root, repo_id, expected_episodes=2, fps=15):
         "action_peak_rad": float(np.max(np.abs(actions))), "videos": streams,
         "timestamp_rule": "frame_index / fps (LeRobot sampling timeline, not hardware exposure sync)",
         "observation_source": "follower public API test-double positions via get_observation() (rad)",
-        "action_source": "passive leader active queries, mapped 1:1 to follower targets (rad)",
+        "action_source": "passive leader queries with leader-to-follower position mapping (rad)",
     }
 
 
@@ -280,17 +284,27 @@ def read_only_check(args):
                        data_bitrate=args.data_bitrate, fd=not args.classic_can,
                        allow_motion=False)
     bus = MotorBus(config, specs, role="leader" if args.leader else "follower")
+    states, errors = {}, {}
     try:
-        bus.connect()
-        states = bus.read_states()
+        bus.native.connect(handshake=False)
+        for name in specs:
+            try:
+                states.update(bus.read_states([name]))
+            except (ConnectionError, TimeoutError) as exc:
+                errors[name] = str(exc)
         rows = {n: {"position_rad": s.position, "velocity_rad_s": s.velocity,
                     "torque_nm": s.torque, "temperature_c": s.temperature,
                     "host_read_elapsed_ms": (time.monotonic()-s.timestamp)*1000}
                 for n, s in states.items()}
-        print(json.dumps({"mode": "read_only", "backend": args.backend,
-                          "states": rows, "motor_bus": "LeRobot DamiaoMotorsBus SI adapter"}, indent=2))
+        print(json.dumps({"mode": "read_only", "backend": args.backend, "interface": config.channel,
+                          "models": {n: spec.model for n, spec in specs.items()},
+                          "states": rows, "errors": errors,
+                          "motor_bus": "LeRobot DamiaoMotorsBus SI adapter"}, indent=2))
     finally:
-        bus.disconnect()
+        if bus.native.is_connected:
+            bus.native.disconnect(disable_torque=False)
+    if errors:
+        raise SystemExit(1)
 
 
 def main():

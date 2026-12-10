@@ -5,6 +5,7 @@ import io
 import json
 import math
 from pathlib import Path
+import struct
 import tempfile
 from threading import Thread
 import time
@@ -107,6 +108,67 @@ class NativeMitTests(unittest.TestCase):
             self.assertAlmostEqual(value,math.degrees(.5),delta=.023)
         finally:
             worker.join(.5)
+
+    def test_fresh_batch_retries_only_missing_motors_without_using_cached_positions(self):
+        requests = []
+
+        def reply():
+            for response in (feedback_frame(2), feedback_frame(1), None, None):
+                request = self.peer.recv(.25)
+                if request is None:
+                    return
+                requests.append(request.data[0])
+                if response is not None:
+                    self.peer.send(response)
+
+        worker = Thread(target=reply)
+        worker.start()
+        try:
+            self.bus.read_state('j2', timeout=.1, fresh=True)
+            self.peer.send(feedback_frame(2))
+            states = self.bus.sync_read_all_states(fresh=True, num_retry=1, timeout=.02)
+        finally:
+            worker.join(.5)
+        self.assertEqual(requests, [2, 1, 2, 2])
+        self.assertEqual(set(states), {'j1'})
+
+    def test_h3510_matches_codec_registers_and_confirms_flash_ack(self):
+        channel = 'h3510-test-' + uuid.uuid4().hex
+        motor = Motor(id=8, model='dmh3510', norm_mode=MotorNormMode.DEGREES,
+                      motor_type_str='dmh3510', recv_id=0x18)
+        bus = DamiaoMotorsBus(port=channel, motors={'gripper': motor}, can_interface='virtual', use_can_fd=False)
+        peer = can.Bus(interface='virtual', channel=channel)
+        bus.connect(handshake=False)
+        self.addCleanup(peer.shutdown)
+        self.addCleanup(lambda: bus.disconnect(disable_torque=False))
+        registers = {0x15: 12.5, 0x16: 280., 0x17: 1.}
+        requests = []
+
+        def reply():
+            while (request := peer.recv(.25)) is not None:
+                requests.append(request)
+                address, command, register = struct.unpack('<HBB', request.data[:4])
+                response = bytes(request.data)
+                if command == 0x33:
+                    response = response[:4] + struct.pack('<f', registers[register])
+                elif command == 0x55:
+                    registers[register] = struct.unpack('<f', request.data[4:])[0]
+                peer.send(can.Message(arbitration_id=0x10 + address, is_extended_id=False, data=response))
+                if command == 0xAA:
+                    return
+
+        worker = Thread(target=reply)
+        worker.start()
+        try:
+            bus.check_dmh3510_mit_limits(write=True)
+            bus.store_parameters()
+        finally:
+            worker.join(.5)
+        self.assertAlmostEqual(registers[0x15], math.radians(359), places=5)
+        self.assertAlmostEqual(registers[0x17], .454, places=6)
+        self.assertEqual(requests[-1].arbitration_id, 0x7FF)
+        self.assertEqual(bytes(requests[-1].data), b'\x08\x00\xaa\x01\x00\x00\x00\x00')
+        self.assertTrue(all(not request.is_fd for request in requests))
 
     def test_batch_uses_each_motor_torque_range(self):
         self.bus.sync_write_mit({'j1': (0., 0., 0., 0., -3.), 'j2': (0., .2, 0., 0., 12.)})

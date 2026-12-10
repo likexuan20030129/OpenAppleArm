@@ -237,10 +237,110 @@ class PublicApiTests(unittest.TestCase):
         self.assertEqual(len(obj.get_action()),8)
         self.assertFalse(any(c[0] in ('write','enable_torque') for c in obj.buses['left'].native.calls))
 
+    def test_bimanual_leader_maps_directions_and_gripper_open_zero(self):
+        cfg = OpenAppleArmTeleoperatorConfig(id='leader_mapping', calibration_format='si',
+            calibration_dir=Path(self.tmp.name),
+            buses={side: BusConfig(backend='mock', channel=f'mock_{side}') for side in ('left', 'right')})
+        leader = OpenAppleArmTeleoperator(cfg)
+        self.addCleanup(leader.disconnect)
+        raw_degrees = (6, -6, -7, -8, -9, 10, 11)
+        expected_degrees = {"left": (6, 6, 7, 8, 9, 10, 11), "right": (6, 6, -7, 8, -9, 10, 11)}
+        for side, bus in leader.buses.items():
+            self.assertTrue(all(motor.model == 'dmh3510' for motor in bus.native.motors.values()))
+            bus.native.frozen.update(bus.joints)
+            for joint, angle in enumerate(raw_degrees, 1):
+                bus.native.positions[f'{side}_joint_{joint}'] = angle
+        leader.connect()
+        opened = leader.get_action()
+        specs = default_joints()
+        left_open = specs['left_gripper'].max_rad
+        right_open = specs['right_gripper'].min_rad
+        for side in ('left', 'right'):
+            for joint, angle in enumerate(expected_degrees[side], 1):
+                self.assertAlmostEqual(opened[f'{side}_joint_{joint}.pos'], math.radians(angle))
+        self.assertAlmostEqual(opened['left_gripper.pos'], left_open)
+        self.assertAlmostEqual(opened['right_gripper.pos'], right_open)
+
+        for left_raw, right_raw, left_target, right_target in (
+            (-15, 15, left_open - math.radians(15), right_open + math.radians(15)),
+            (5, -5, left_open, right_open),
+            (-65, 65, specs['left_gripper'].min_rad, specs['right_gripper'].max_rad),
+        ):
+            leader.buses['left'].native.positions['left_gripper'] = left_raw
+            leader.buses['right'].native.positions['right_gripper'] = right_raw
+            action = leader.get_action()
+            self.assertAlmostEqual(action['left_gripper.pos'], left_target)
+            self.assertAlmostEqual(action['right_gripper.pos'], right_target)
+            self.assertAlmostEqual(leader.last_states['left_gripper'].position, math.radians(left_raw))
+            self.assertAlmostEqual(leader.last_states['right_gripper'].position, math.radians(right_raw))
+        leader.disconnect()
+        for bus in leader.buses.values():
+            self.assertEqual(bus.native.calls[0], ('connect', False))
+            self.assertEqual(bus.native.calls[-1], ('disconnect', False))
+            self.assertTrue(all(call[0] in ('connect', 'sync_read_all_states', 'disconnect') for call in bus.native.calls))
+
     def test_removed_low_level_files_are_absent(self):
         root=Path(__file__).resolve().parents[1]/'lerobot_robot_openapplearm/lerobot_robot_openapplearm'
         for file in ('_socketcan.py','_damiao_codec.py','_sdk_can.py','gravity.py'):
             self.assertFalse((root/file).exists(),file)
+
+    def test_right_teleop_stays_at_command_endpoint_and_steps_large_live_changes(self):
+        from teleoperate_right import PositionTargetRamp
+
+        cfg = OpenAppleArmTeleoperatorConfig(
+            id='right_targets', calibration_format='si', calibration_dir=Path(self.tmp.name),
+            buses={'right': BusConfig(backend='mock', channel='mock_right')},
+            clamp_position_targets=True,
+        )
+        leader = OpenAppleArmTeleoperator(cfg)
+        leader.connect()
+        self.addCleanup(leader.disconnect)
+        motor = leader.buses['right'].native
+        motor.frozen.update(motor.positions)
+        motor.positions['right_joint_4'] = 12.
+        motor.positions['right_joint_6'] = 70.
+        target = leader.get_action()
+        self.assertEqual(target['right_joint_4.pos'], cfg.joints['right_joint_4'].min_rad)
+        self.assertEqual(target['right_joint_6.pos'], cfg.joints['right_joint_6'].max_rad)
+        self.assertAlmostEqual(leader.last_states['right_joint_4'].position, math.radians(-12))
+
+        robot_config = OpenAppleArmRobotConfig(buses={'right': BusConfig(channel='can3')})
+        ramp = PositionTargetRamp(robot_config)
+        ramp.apply(target, target)
+        ramp.apply(target, target)
+        self.assertTrue(ramp.aligned)
+        destination = {**target, 'right_joint_1.pos': math.radians(55)}
+        previous = target
+        for _ in range(10):
+            command = ramp.apply(destination, target)
+            step = abs(command['right_joint_1.pos'] - previous['right_joint_1.pos'])
+            self.assertLess(step, robot_config.max_target_step_rad)
+            previous = command
+        self.assertEqual(previous, destination)
+
+    def test_active_leader_uses_zero_gains_and_stops_on_lost_feedback(self):
+        cfg = OpenAppleArmTeleoperatorConfig(
+            id='active_leader', calibration_format='si', calibration_dir=Path(self.tmp.name),
+            buses={'left': BusConfig(channel='can0', fd=False, allow_motion=True)},
+        )
+        leader = OpenAppleArmTeleoperator(cfg)
+        leader._save_calibration()
+        self.addCleanup(leader.disconnect)
+        leader.connect()
+        native = leader.buses['left'].native
+        commands = next(call[1] for call in native.calls if call[0] == 'sync_write_mit')
+        self.assertEqual(len(commands), 8)
+        self.assertTrue(all((kp, kd, dq, tau) == (0., 0., 0., 0.) for kp, kd, _, dq, tau in commands.values()))
+        self.assertEqual(len(native.enabled), 8)
+        native.missing.add('left_gripper')
+        with self.assertRaises(RuntimeError):
+            leader.get_action()
+        self.assertFalse(leader.is_connected)
+        self.assertFalse(native.enabled)
+        native.missing.clear()
+        with self.assertRaisesRegex(RuntimeError, 'disconnected'):
+            leader.get_action()
+        self.assertEqual(sum(call[0] == 'enable_torque' for call in native.calls), 1)
 
 
 if __name__=='__main__':unittest.main()

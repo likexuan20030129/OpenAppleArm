@@ -126,7 +126,8 @@ class OfficialCalibrationTests(unittest.TestCase):
             obj.disconnect()
             self.assertEqual({path.name: path.read_bytes() for path in config.calibration_dir.glob('*.json')}, before)
             for bus in obj.buses.values():
-                self.assertTrue(all(call[0] in ('connect', 'read', 'disconnect') for call in bus.native.calls))
+                self.assertTrue(all(call[0] in ('connect', 'read', 'sync_read_all_states', 'disconnect')
+                                    for call in bus.native.calls))
 
     def test_plugin_cannot_overwrite_native_files_with_si_calibration(self):
         for leader in (False, True):

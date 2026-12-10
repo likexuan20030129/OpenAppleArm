@@ -30,6 +30,23 @@ python scripts/apply_lerobot_mit_patch.py
 
 `lerobot-0.7.0-record-no-leader.patch`让官方录制器对声明 `supports_gravity_compensation` 的Robot处理空主臂动作：调用 `send_action({})`保持最后有效目标及重力补偿，并复用原有跳帧/计时分支，不记录缺失动作。其余机器人和有效动作的处理流程不变。安装脚本自动应用并备份为 `lerobot_record.py.before_openapplearm_no_leader`。遥操默认处理器保留空字典，无需修改官方遥操脚本。
 
+## DMH3510 主臂标定与反馈
+
+主臂插件默认使用经典 CAN 1 Mbps，并在连接时只读校验电机端 MIT 量程。DMH3510 的位置、速度、力矩编解码满量程为 ±359°、±280 rad/s、±0.454 N·m。批量读取只提交本周期得到完整反馈的动作。
+
+用官方标定给每侧设零并存入 Flash 时，设置对应的 `save_to_flash=true`。确认零位后，LeRobot 先在失能状态下对齐并回读 P_MAX、T_MAX，校验 V_MAX，再设零、读回关节角度、逐台等待 Flash 回包。Flash 命令会保存电机当前的全部参数。
+
+```bash
+.venv/bin/lerobot-calibrate \
+  --teleop.type=bi_openarm_leader --teleop.id=my_openarm_leader \
+  --teleop.calibration_dir="$HOME/.cache/huggingface/lerobot/calibration/teleoperators/openarm_leader" \
+  --teleop.left_arm_config.port=can0 --teleop.left_arm_config.use_can_fd=false \
+  --teleop.right_arm_config.port=can1 --teleop.right_arm_config.use_can_fd=false \
+  --teleop.left_arm_config.save_to_flash=true --teleop.right_arm_config.save_to_flash=true
+```
+
+遥操配置中，主臂总线的 `allow_motion: false` 使用被动批读。现场明确允许使能时，可将该主臂总线设为 `allow_motion: true`，在确认电机处于 MIT 模式后用零增益使能，约每 100 ms 发送一次 MIT 保持帧。主动模式发生故障时退出并尝试失能。
+
 ## 控制API
 
 ```python

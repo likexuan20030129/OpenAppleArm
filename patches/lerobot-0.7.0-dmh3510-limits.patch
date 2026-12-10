@@ -1,0 +1,11 @@
+--- a/lerobot/motors/damiao/tables.py
++++ b/lerobot/motors/damiao/tables.py
+@@ -106,7 +106,7 @@
+     MotorType.DM8009: (12.5, 45, 54),
+     MotorType.DM10010L: (12.5, 25, 200),
+     MotorType.DM10010: (12.5, 20, 200),
+-    MotorType.DMH3510: (12.5, 280, 1),
++    MotorType.DMH3510: (6.265732014659643, 280, 0.454),  # 359 degrees, rad/s, N.m
+     MotorType.DMH6215: (12.5, 45, 10),
+     MotorType.DMG6220: (12.5, 45, 10),
+ }

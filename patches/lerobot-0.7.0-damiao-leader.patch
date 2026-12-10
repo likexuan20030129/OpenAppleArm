@@ -1,0 +1,193 @@
+--- a/lerobot/motors/damiao/damiao.py
++++ b/lerobot/motors/damiao/damiao.py
+@@ -17,6 +17,7 @@
+ # https://github.com/cmjang/DM_Control_Python
+ 
+ import logging
++import struct
+ import time
+ from contextlib import contextmanager
+ from copy import deepcopy
+@@ -44,8 +45,11 @@
+     AVAILABLE_BAUDRATES,
+     CAN_CMD_DISABLE,
+     CAN_CMD_ENABLE,
++    CAN_CMD_QUERY_PARAM,
+     CAN_CMD_REFRESH,
++    CAN_CMD_SAVE_PARAM,
+     CAN_CMD_SET_ZERO,
++    CAN_CMD_WRITE_PARAM,
+     CAN_PARAM_ID,
+     DEFAULT_BAUDRATE,
+     DEFAULT_TIMEOUT_MS,
+@@ -338,6 +342,84 @@
+             self._send_simple_command(motor, CAN_CMD_SET_ZERO)
+             time.sleep(MEDIUM_TIMEOUT_SEC)
+ 
++    def _exchange_parameter(self, name: str, command: int, register: int, value: bytes = b"") -> bytes:
++        """Exchange one H-series parameter frame with the addressed motor."""
++        header = struct.pack("<HBB", self._get_motor_id(name), command, register)
++        recv_id = self._get_motor_recv_id(name)
++        while self.canbus.recv(timeout=0.0) is not None:
++            pass
++        not_before = time.time()
++        self.canbus.send(can.Message(
++            arbitration_id=CAN_PARAM_ID, data=(header + value).ljust(8, b"\0"),
++            is_extended_id=False, is_fd=self.use_can_fd
++        ))
++
++        # The H3510 documents up to 30 ms for a single Flash store.
++        deadline = time.monotonic() + 0.15
++        expected_sizes = (4, 8) if command == CAN_CMD_SAVE_PARAM else (8,)
++        while (remaining := deadline - time.monotonic()) > 0:
++            reply = self._recv_motor_response(recv_id, timeout=remaining, not_before=not_before)
++            if reply is None:
++                break
++            if (not reply.is_extended_id and not reply.is_error_frame and not reply.is_remote_frame
++                    and len(reply.data) in expected_sizes and bytes(reply.data[:4]) == header):
++                return bytes(reply.data[4:])
++        raise ConnectionError(f"{name}: no reply for parameter command 0x{command:02x}, address 0x{register:02x}")
++
++    def _read_float_parameter(self, name: str, register: int) -> float:
++        value = struct.unpack("<f", self._exchange_parameter(name, CAN_CMD_QUERY_PARAM, register))[0]
++        if not np.isfinite(value):
++            raise ValueError(f"{name}: non-finite parameter at address 0x{register:02x}")
++        return value
++
++    @check_if_not_connected
++    def check_dmh3510_mit_limits(
++        self, motors: str | list[str] | None = None, *, write: bool = False, require_mit: bool = False,
++    ) -> None:
++        """Check the H3510 MIT codec against motor parameters; writes require disabled motors."""
++        names = self._get_motors_list(motors)
++        if any(self._motor_types[name] != MotorType.DMH3510 for name in names):
++            raise ValueError("This MIT profile is specific to DMH3510")
++        pmax, vmax, tmax = MOTOR_LIMIT_PARAMS[MotorType.DMH3510]
++        registers = ((0x15, pmax, 1e-3), (0x17, tmax, 1e-4))
++        current = {}
++        for name in names:
++            if require_mit:
++                mode = struct.unpack("<I", self._exchange_parameter(name, CAN_CMD_QUERY_PARAM, 0x0A))[0]
++                if mode != 1:
++                    raise ValueError(f"{name}: expected MIT control mode (1), read {mode}")
++            actual_vmax = self._read_float_parameter(name, 0x16)
++            if not np.isclose(actual_vmax, vmax, atol=1e-3, rtol=0.0):
++                raise ValueError(f"{name}: V_MAX={actual_vmax} disagrees with the DMH3510 codec V_MAX={vmax}")
++            current[name] = {register: self._read_float_parameter(name, register) for register, _, _ in registers}
++
++        for name, limits in current.items():
++            for register, expected, tolerance in registers:
++                if np.isclose(limits[register], expected, atol=tolerance, rtol=0.0):
++                    continue
++                if not write:
++                    raise ValueError(
++                        f"{name}: MIT register 0x{register:02x}={limits[register]} disagrees with codec {expected}"
++                    )
++                encoded = struct.pack("<f", expected)
++                reply = self._exchange_parameter(name, CAN_CMD_WRITE_PARAM, register, encoded)
++                if reply != encoded:
++                    raise RuntimeError(f"{name}: register 0x{register:02x} write reply differs from the request")
++                if not np.isclose(self._read_float_parameter(name, register), expected, atol=tolerance, rtol=0.0):
++                    raise RuntimeError(f"{name}: register 0x{register:02x} readback differs from the request")
++
++    @check_if_not_connected
++    def store_parameters(self, motors: str | list[str] | None = None) -> None:
++        """Store current H-series parameters in Flash. Motors must already be disabled."""
++        stored = []
++        for name in self._get_motors_list(motors):
++            try:
++                self._exchange_parameter(name, CAN_CMD_SAVE_PARAM, 0x01)
++            except (OSError, can.CanError) as exc:
++                raise ConnectionError(f"{name}: Flash store unconfirmed; confirmed motors: {stored}") from exc
++            stored.append(name)
++            logger.info("%s: Flash store acknowledged", name)
++
+     def _refresh_motor(
+         self, motor: NameOrID, timeout: float = SHORT_TIMEOUT_SEC, *, fresh: bool = False
+     ) -> can.Message | None:
+@@ -722,29 +804,39 @@
+         motors: str | list[str] | None = None,
+         *,
+         num_retry: int = 0,
++        fresh: bool = False,
++        timeout: float = MEDIUM_TIMEOUT_SEC,
+     ) -> dict[str, MotorState]:
+-        """
+-        Read ALL motor states (position, velocity, torque) from multiple motors in ONE refresh cycle.
+-
+-        Returns:
+-            Dictionary mapping motor names to state dicts with keys: 'position', 'velocity', 'torque'
+-            Example: {'joint_1': {'position': 45.2, 'velocity': 1.3, 'torque': 0.5}, ...}
+-        """
++        """Batch telemetry. For fresh reads, omit missing motors and retry only those."""
+         target_motors = self._get_motors_list(motors)
+-        self._batch_refresh(target_motors)
+-
+-        result = {}
+-        for motor in target_motors:
+-            result[motor] = self._last_known_states[motor].copy()
+-        return result
+-
+-    def _batch_refresh(self, motors: list[str]) -> None:
+-        """Internal helper to refresh a list of motors and update cache."""
++        if not np.isfinite(timeout) or timeout <= 0:
++            raise ValueError("Read timeout must be finite and positive")
++        if not fresh:
++            self._batch_refresh(target_motors, timeout=timeout)
++            return {motor: self._last_known_states[motor].copy() for motor in target_motors}
++
++        if type(num_retry) is not int or num_retry < 0:
++            raise ValueError("num_retry must be a nonnegative integer")
++        received = {}
++        pending = target_motors
++        for _ in range(num_retry + 1):
++            received.update(self._batch_refresh(pending, fresh=True, timeout=timeout))
++            pending = [motor for motor in pending if motor not in received]
++            if not pending:
++                break
++        return received
+ 
++    def _batch_refresh(
++        self, motors: list[str], *, fresh: bool = False, timeout: float = MEDIUM_TIMEOUT_SEC,
++    ) -> dict[str, MotorState]:
++        """Refresh a batch, update the cache and return this batch's decoded replies."""
+         if self.canbus is None:
+             raise RuntimeError("CAN bus is not initialized.")
+ 
+-        # Send refresh commands
++        if fresh:
++            while self.canbus.recv(timeout=0.0) is not None:
++                pass
++        not_before = time.time() if fresh else None
+         for motor in motors:
+             motor_id = self._get_motor_id(motor)
+             data = [motor_id & 0xFF, (motor_id >> 8) & 0xFF, CAN_CMD_REFRESH, 0, 0, 0, 0, 0]
+@@ -753,18 +845,18 @@
+             )
+             self.canbus.send(msg)
+ 
+-        # Collect responses
+-        expected_recv_ids = [self._get_motor_recv_id(m) for m in motors]
+-        responses = self._recv_all_responses(expected_recv_ids, timeout=MEDIUM_TIMEOUT_SEC)
+-
+-        # Update cache
+-        for motor in motors:
+-            recv_id = self._get_motor_recv_id(motor)
++        recv_ids = {motor: self._get_motor_recv_id(motor) for motor in motors}
++        responses = self._recv_all_responses(list(recv_ids.values()), timeout=timeout, not_before=not_before)
++        states = {}
++        for motor, recv_id in recv_ids.items():
+             msg = responses.get(recv_id)
+-            if msg:
+-                self._process_response(motor, msg)
+-            else:
++            if msg is not None:
++                state = self._process_response(motor, msg)
++                if state is not None:
++                    states[motor] = state
++            elif not fresh:
+                 logger.warning(f"Packet drop: {motor} (ID: 0x{recv_id:02X}). Using last known state.")
++        return states
+ 
+     @check_if_not_connected
+     def sync_write(

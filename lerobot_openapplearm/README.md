@@ -13,6 +13,8 @@
 
 `openapplearm_leader`默认 `allow_missing_signals: true`，主臂缺失时返回空动作、保留会话，以 `retry_interval_s: 1.0` 只读重连；`signal_available`表示当前是否有有效样本。缺少主臂标定同样不生成动作，不会自动设零；恢复后仍核对标定。设置 `allow_missing_signals: false` 可要求主臂必须在线。缺信号不停止从臂补偿，真正的从臂通信或限位故障仍走退出清理。
 
+主臂默认映射中，左侧 J2–J5 和右侧 J2、J4 反向。其余手臂关节按主臂读数方向映射。J8 的主臂零位对应从臂全开，默认左 `+0.7854 rad`、右 `−0.7854 rad`。左主臂负角度、右主臂正角度以 1:1 的角度变化闭合，到从臂夹爪端点后截断目标。该映射在 `openapplearm_leader` 中生成位置动作，官方 `openarm_leader` 配置用于主臂电机型号和零点标定。
+
 `configs/hardware.example.yaml`为硬件配置示例，默认 `allow_motion: false`。运动配置需填写实际接口、坐标和相机设备，并显式允许运动。
 
 只读连接使用 `connect(handshake=False)`，退出使用 `disconnect(disable_torque=False)`。原生批量读取丢包时可能返回缓存，不能据此判断全部电机通信通过；公开API没有硬件使能位或电机采样时间。

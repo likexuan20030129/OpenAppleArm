@@ -33,12 +33,14 @@ def default_joints(leader: bool = False) -> dict[str, JointSpec]:
     # These are protocol family names, not an assertion of the physical revision.
     models = ["dm8009", "dm8009", "dm4340", "dm4340", "dm4310", "dm4310", "dm4310", "dm4310"]
     for side in ("left", "right"):
+        reversed_leader_joints = (2, 3, 4, 5) if side == "left" else (2, 4)
         names = [f"{side}_joint_{i}" for i in range(1, 8)] + [f"{side}_gripper"]
         for i, name in enumerate(names):
             limit = limits[DEFAULT_JOINT_NAMES[name]]
             result[name] = JointSpec(
                 id=i + 1, recv_id=0x11 + i,
                 model="dmh3510" if leader else models[i],
+                direction=-1 if leader and i + 1 in reversed_leader_joints else 1,
                 min_rad=float(limit.get("lower")), max_rad=float(limit.get("upper")),
             )
     return result

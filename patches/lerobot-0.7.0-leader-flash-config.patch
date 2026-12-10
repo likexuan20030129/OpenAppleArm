@@ -1,0 +1,12 @@
+--- a/lerobot/teleoperators/openarm_leader/config_openarm_leader.py
++++ b/lerobot/teleoperators/openarm_leader/config_openarm_leader.py
+@@ -55,6 +55,9 @@
+     # When enabled, motors have torque disabled for manual movement
+     manual_control: bool = True
+ 
++    # Only used for explicit calibration.
++    save_to_flash: bool = False
++
+     # When True, expose `.vel` and `.torque` per motor in action features.
+     # Default False for compatibility with the position-only openarm_mini teleoperator.
+     use_velocity_and_torque: bool = False

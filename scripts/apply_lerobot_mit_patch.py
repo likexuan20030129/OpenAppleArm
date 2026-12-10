@@ -22,6 +22,13 @@ def apply_patch(target, patch, backup_suffix):
     print(f"Applied {patch.name}: {target}\nOriginal source: {backup}")
 
 
+def is_applied(target, patch):
+    return subprocess.run(
+        ["patch", "--batch", str(target), str(patch), "--reverse", "--dry-run"],
+        capture_output=True, text=True,
+    ).returncode == 0
+
+
 def main():
     package = distribution("lerobot")
     if package.version != "0.7.0":
@@ -29,20 +36,26 @@ def main():
     patch_dir = Path(__file__).resolve().parents[1] / "patches"
     damiao = Path(package.locate_file("lerobot/motors/damiao/damiao.py")).resolve()
     feedback_patch = patch_dir / "lerobot-0.7.0-damiao-feedback.patch"
-    feedback_applied = subprocess.run(
-        ["patch", "--batch", str(damiao), str(feedback_patch), "--reverse", "--dry-run"],
-        capture_output=True, text=True,
-    ).returncode == 0
-    if feedback_applied:
+    if is_applied(damiao, feedback_patch):
         print(f"LeRobot MIT and feedback patches already applied: {damiao}")
     else:
         apply_patch(damiao, patch_dir / "lerobot-0.7.0-damiao-mit.patch", ".py.before_openapplearm_mit")
         apply_patch(damiao, feedback_patch, ".py.before_openapplearm_feedback")
+    apply_patch(damiao, patch_dir / "lerobot-0.7.0-damiao-leader.patch", ".py.before_openapplearm_leader")
+    leader = Path(package.locate_file("lerobot/teleoperators/openarm_leader/openarm_leader.py")).resolve()
+    leader_flash = patch_dir / "lerobot-0.7.0-leader-flash.patch"
+    if not is_applied(leader, leader_flash):
+        apply_patch(leader, patch_dir / "lerobot-0.7.0-openarm-leader-connect.patch", ".py.before_openapplearm_connect")
+    apply_patch(leader, leader_flash, ".py.before_openapplearm_flash")
     for source, patch_name, backup_suffix in (
+        ("lerobot/motors/damiao/tables.py",
+         "lerobot-0.7.0-dmh3510-limits.patch", ".py.before_openapplearm_dmh3510"),
         ("lerobot/teleoperators/openarm_leader/config_openarm_leader.py",
          "lerobot-0.7.0-openarm-leader-dmh3510.patch", ".py.before_openapplearm_dmh3510"),
-        ("lerobot/teleoperators/openarm_leader/openarm_leader.py",
-         "lerobot-0.7.0-openarm-leader-connect.patch", ".py.before_openapplearm_connect"),
+        ("lerobot/teleoperators/openarm_leader/config_openarm_leader.py",
+         "lerobot-0.7.0-leader-flash-config.patch", ".py.before_openapplearm_flash"),
+        ("lerobot/teleoperators/bi_openarm_leader/bi_openarm_leader.py",
+         "lerobot-0.7.0-bi-leader-flash.patch", ".py.before_openapplearm_flash"),
         ("lerobot/robots/openarm_follower/openarm_follower.py",
          "lerobot-0.7.0-openarm-follower-connect.patch", ".py.before_openapplearm_connect"),
         ("lerobot/scripts/lerobot_record.py", "lerobot-0.7.0-record-no-leader.patch", ".py.before_openapplearm_no_leader"),

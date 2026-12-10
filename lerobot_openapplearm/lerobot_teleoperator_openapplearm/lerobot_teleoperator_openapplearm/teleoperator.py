@@ -1,4 +1,4 @@
-"""One-to-one DM-H3510 leader, without gravity or force feedback."""
+"""DM-H3510 leader mapped to the follower's position coordinates."""
 import copy
 import logging
 import time
@@ -30,6 +30,9 @@ class OpenAppleArmTeleoperator(CalibrationMixin, Teleoperator):
         self.buses = {side: MotorBus(cfg, {n: s for n, s in self._joint_specs.items()
                                          if n.startswith(side + "_")}, role="leader")
                       for side, cfg in config.buses.items()}
+        self._active_feedback_buses = tuple(
+            bus for bus in self.buses.values() if bus.config.backend == "socketcan" and bus.config.allow_motion
+        )
         self._connected = False
         self.last_states = {}
         self.signal_available = False
@@ -57,7 +60,7 @@ class OpenAppleArmTeleoperator(CalibrationMixin, Teleoperator):
         return self._connected and all(b.is_connected for b in self.buses.values())
 
     def configure(self):
-        """Read-only connection; the public API does not expose enabled-state bits."""
+        """Leader feedback uses the configured passive or zero-gain mode."""
 
     def connect(self, calibrate=True):
         if self._connected:
@@ -86,8 +89,11 @@ class OpenAppleArmTeleoperator(CalibrationMixin, Teleoperator):
             return {}
         try:
             return self._read_action()
-        except COMMUNICATION_ERRORS as exc:
-            if not self.config.allow_missing_signals:
+        except BaseException as exc:
+            if self._active_feedback_buses:
+                self.disconnect()
+                raise
+            if not isinstance(exc, COMMUNICATION_ERRORS) or not self.config.allow_missing_signals:
                 raise
             self.signal_available = False
             self.last_states = {}
@@ -111,16 +117,24 @@ class OpenAppleArmTeleoperator(CalibrationMixin, Teleoperator):
                 bus.connect()
             states.update(bus.read_states())
         self.last_states = states
-        # Units/sign/zero are already converted to calibrated robot coordinates.
-        # There is no gain or range normalization: the angle mapping is 1:1.
+        # The motor bus already applies the calibrated direction and zero.
         action = {}
         for n in self.joint_names:
             q, spec = states[n].position, self._joint_specs[n]
+            if n.endswith("_gripper"):
+                # Follower open is the positive endpoint on the left and the
+                # negative endpoint on the right. The leader starts at zero.
+                opened = spec.max_rad if n.startswith("left_") else spec.min_rad
+                action[f"{n}.pos"] = min(max(opened + q, spec.min_rad), spec.max_rad)
+                continue
             tolerance = self.buses[n.split("_")[0]].position_lsb(n)
-            if not spec.min_rad-tolerance <= q <= spec.max_rad+tolerance:
+            within_limits = spec.min_rad - tolerance <= q <= spec.max_rad + tolerance
+            if not within_limits and not self.config.clamp_position_targets:
                 raise ValueError(f"{n}: leader angle exceeds calibrated limits")
-            # Normalize only a one-LSB boundary error. Preserve measured states.
             action[f"{n}.pos"] = min(max(q, spec.min_rad), spec.max_rad)
+        if self._check_calibration:
+            for bus in self._active_feedback_buses:
+                bus.keep_leader_feedback_alive(states)
         if self._missing_reported:
             LOG.info('Leader signal restored')
         self.signal_available = True
@@ -140,5 +154,6 @@ class OpenAppleArmTeleoperator(CalibrationMixin, Teleoperator):
                 errors.append(exc)
         self._connected = False
         self.signal_available = False
+        self.last_states = {}
         if errors:
             raise RuntimeError(f"Leader cleanup failed: {errors}")
